@@ -154,3 +154,17 @@ def test_admin_sign_out_all_revokes_every_token(tmp_path, monkeypatch):
     assert admin.main(["sign-out-all"]) == 0
     assert anyio.run(provider.load_access_token, token) is None
     provider.close()
+
+
+def test_passphrase_limiter_backstop_trips_on_a_many_address_attack():
+    from o2mcp.hosted.oauth import PassphraseLimiter
+
+    clock = [1000.0]
+    limiter = PassphraseLimiter(lambda: clock[0], per_client=5, global_max=12)
+    for i in range(11):
+        limiter.record(f"10.0.0.{i}")
+    assert not limiter.blocked("10.0.0.99")
+    limiter.record("10.0.0.11")
+    assert limiter.blocked("10.0.0.99"), "the all-clients backstop trips"
+    clock[0] += 5 * 60 + 1
+    assert not limiter.blocked("10.0.0.99"), "and clears with the window"

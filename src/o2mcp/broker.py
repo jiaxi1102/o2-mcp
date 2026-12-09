@@ -5,8 +5,10 @@ An OpenSSH ControlMaster reuses one TCP/authentication transport, but each
 can apply Duo policy at that later boundary. This broker instead owns one SSH
 process whose single remote session runs :func:`remote_helper_source` for the
 entire broker lifetime. Independent MCP processes send dynamically framed
-commands to a mode-0600 Unix socket; the broker serializes them over that one
-already-authorized channel.
+commands to a mode-0600 Unix socket; the broker multiplexes them over that one
+already-authorized channel, up to a small configured number at a time, each
+result frame tagged with its request id. Concurrency never opens another SSH
+channel or login.
 
 The daemon never reconnects. If SSH or the remote helper exits, the Unix socket
 is removed and later operations fail locally. The durable O2 policy is checked
@@ -38,6 +40,7 @@ from typing import Any, BinaryIO, Callable
 
 from o2mcp.broker_protocol import (
     MAX_COMMAND_BYTES,
+    MAX_CONCURRENT_COMMANDS_LIMIT,
     MAX_FRAME_BYTES,
     MAX_REQUEST_ID_BYTES,
     MAX_STDIN_BYTES,
@@ -132,6 +135,10 @@ _MINIMUM_SOCKET_TIMEOUT_SECONDS = 0.001
 # the full command stays out of the receipt: the digest identifies a repeat
 # offender without copying arguments that may embed sensitive paths.
 MAX_STATE_COMMAND_PREVIEW_CHARS = 200
+# Local connections are each served on their own thread so a ping or stop is
+# never stuck behind running commands. Bounded well above the listen backlog's
+# realistic use; past it a connection is refused rather than queued forever.
+MAX_LOCAL_HANDLER_THREADS = 128
 
 
 def _is_bounded_positive_timeout(value: Any) -> bool:
@@ -727,7 +734,11 @@ class BrokerClient:
 
         state = _read_state(self.paths)
         in_flight = state.get("in_flight")
-        if isinstance(in_flight, dict) and in_flight.get("request_id") == request_id:
+        running = state.get("in_flight_commands")
+        running_ids = {
+            item.get("request_id") for item in (running if isinstance(running, list) else []) if isinstance(item, dict)
+        }
+        if (isinstance(in_flight, dict) and in_flight.get("request_id") == request_id) or request_id in running_ids:
             return O2BrokerCommandOutcomeUnknownError(
                 f"O2 broker command {request_id} was not acknowledged within {waited:.0f}s, but the broker "
                 "receipt records it as the command now running. It was dispatched; do not retry. Inspect "
@@ -763,10 +774,22 @@ class BrokerClient:
             # explains an unanswered ping.
             state = _read_state(self.paths)
             return {**state, **self._busy_summary(state), "responsive": False, "local_error": str(exc)}
-        # A serialized daemon can only answer between commands, so a pong is
-        # positive proof that nothing occupies the channel. That evidence
-        # outranks the receipt and retires an in-flight record that a suppressed
-        # best-effort completion write would otherwise leave standing forever.
+        # The daemon answers pings while commands run and reports how many are
+        # running. Zero is positive proof that nothing occupies the channel and
+        # retires an in-flight record that a suppressed best-effort completion
+        # write would otherwise leave standing forever. (An older, serialized
+        # daemon omits the count and can only answer between commands.)
+        running = pong.get("in_flight")
+        if isinstance(running, int) and not isinstance(running, bool) and running > 0:
+            # The daemon publishes its receipt just after each dispatch, so a
+            # pong can briefly run ahead of it; give the receipt a moment.
+            for _ in range(10):
+                state = _read_state(self.paths)
+                summary = self._busy_summary(state)
+                if summary.get("busy"):
+                    break
+                time.sleep(0.02)
+            return {**state, **summary, "busy": True, "running_commands": running, "responsive": True, "daemon": pong}
         return {**state, "busy": False, "responsive": True, "daemon": pong}
 
     def launch_in_progress(self) -> bool:
@@ -819,15 +842,11 @@ class BrokerClient:
         intent survives their own timeout. An older daemon ignores the flag and
         simply behaves as before.
 
-        It is graceful and it is queued, which bounds how fast it can possibly
-        act. The daemon serves one connection at a time from a FIFO accept
-        queue, so a forced stop takes effect after the in-flight command *and
-        any connections already queued ahead of it* have been served -- a delay
-        bounded by queue depth times the per-command ceiling, not by one
-        command. Nothing here abandons a running command, and no request jumps
-        the queue; a stop that must act immediately still needs a signal sent by
-        hand, and a control path that is not behind the command queue is the
-        proper fix.
+        The daemon serves each connection on its own thread, so a stop is
+        answered at once even while commands run. It is still graceful: no new
+        command is dispatched after it, and commands already running finish
+        (bounded by their own deadlines) before the channel closes. An older,
+        serialized daemon still reaches the stop only between commands.
         """
 
         # A forced stop is an explicit operator action against a broker that is
@@ -874,7 +893,12 @@ class _DeadlineSocketReader:
 
 
 class BrokerServer:
-    """Own one transport process and serialize local clients over its streams."""
+    """Own one transport process and multiplex local clients over its streams.
+
+    Up to ``max_concurrent`` commands run at once over the one SSH channel; the
+    default of 1 keeps the original strictly serial behaviour for direct
+    constructions, and production launches pass the configured value.
+    """
 
     def __init__(
         self,
@@ -894,6 +918,7 @@ class BrokerServer:
         remote_write_timeout: float = DEFAULT_REMOTE_WRITE_TIMEOUT_SECONDS,
         remote_response_grace: float = DEFAULT_REMOTE_RESPONSE_GRACE_SECONDS,
         clock: Callable[[], float] = time.time,
+        max_concurrent: int = 1,
     ) -> None:
         self.paths = paths
         self.policy = O2PolicyStore(policy_file)
@@ -936,6 +961,25 @@ class BrokerServer:
         self._in_flight: dict[str, Any] | None = None
         self._state: dict[str, Any] = {}
         self._lock_handle: BinaryIO | None = None
+        if (
+            isinstance(max_concurrent, bool)
+            or not isinstance(max_concurrent, int)
+            or not 1 <= max_concurrent <= MAX_CONCURRENT_COMMANDS_LIMIT
+        ):
+            raise ValueError(f"broker max_concurrent must be a whole number from 1 to {MAX_CONCURRENT_COMMANDS_LIMIT}")
+        # Commands share the one SSH channel; results come back tagged with
+        # their request id and the reader thread routes them.
+        self.max_concurrent = max_concurrent
+        self._slots = threading.BoundedSemaphore(max_concurrent)
+        self._client_threads = threading.BoundedSemaphore(MAX_LOCAL_HANDLER_THREADS)
+        self._pending: dict[str, dict[str, Any]] = {}
+        self._in_flight_by_id: dict[str, dict[str, Any]] = {}
+        self._pending_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._remote_write_lock = threading.Lock()
+        self._failure: str | None = None
+        self._frame_started_at: float | None = None
+        self._last_progress_at: float | None = None
 
     def _write_state(self, status: str, **details: Any) -> None:
         """Persist an operator-readable lifecycle receipt after each transition."""
@@ -1281,13 +1325,154 @@ class BrokerServer:
         except OSError:
             return True
 
-    def _handle_client(self, client: socket.socket, remote_in: BinaryIO, remote_out: BinaryIO) -> None:
-        """Handle one local request, forwarding only validated exec frames."""
+    # -- concurrent dispatch ---------------------------------------------------------
+    def _in_flight_commands(self) -> list[dict[str, Any]]:
+        with self._pending_lock:
+            return sorted(self._in_flight_by_id.values(), key=lambda item: item["dispatched_at"])
 
-        # One same-user process must not be able to monopolize the serialized
-        # broker by sending only a frame prefix. The timeout covers receipt of
-        # the first and only local request; command execution has its own remote
-        # deadline after the explicit dispatch acknowledgement.
+    def _publish(self, status: str = "ready", **details: Any) -> None:
+        """Write the receipt with the current in-flight view; diagnostic, so best effort."""
+
+        with self._state_lock:
+            commands = self._in_flight_commands()
+            # ``in_flight`` stays the oldest running command so every existing
+            # reader (busy summaries, undispatched classification) keeps working.
+            self._in_flight = commands[0] if commands else None
+            with suppress(OSError):
+                self._write_state(
+                    status,
+                    in_flight=self._in_flight,
+                    in_flight_commands=commands,
+                    max_concurrent_commands=self.max_concurrent,
+                    **details,
+                )
+
+    def _fail(self, reason: str) -> None:
+        """Record the first fatal transport failure and release every waiter.
+
+        After a dispatched frame the outcome of every running command is unknown,
+        so waiters get no result: their callers report an unknown outcome rather
+        than a retry-safe one. The main loop then exits and never reconnects.
+        """
+
+        with self._pending_lock:
+            if self._failure is None:
+                self._failure = reason
+            waiters = list(self._pending.values())
+            self._pending.clear()
+        for waiter in waiters:
+            waiter["event"].set()
+
+    def _reader_loop(self, remote_out: BinaryIO) -> None:
+        """Route every result frame on the one stream to the request that sent it."""
+
+        server = self
+
+        class ProgressReader:
+            def read(self, size: int) -> bytes:
+                chunk = remote_out.read(min(size, 4096))
+                if chunk:
+                    now = time.monotonic()
+                    with server._pending_lock:
+                        if server._frame_started_at is None:
+                            server._frame_started_at = now
+                        server._last_progress_at = now
+                return chunk
+
+        reader = ProgressReader()
+        while True:
+            try:
+                response = read_frame(reader)
+            except Exception as exc:  # noqa: BLE001 - any stream failure ends the channel
+                self._fail(f"persistent remote stream failed: {exc}")
+                return
+            with self._pending_lock:
+                self._frame_started_at = None
+                waiter = self._pending.pop(response.get("id"), None) if isinstance(response.get("id"), str) else None
+            if waiter is None:
+                self._fail("remote response id does not match any dispatched request")
+                self._terminate_transport(timeout=1.0)
+                return
+            waiter["response"] = response
+            waiter["event"].set()
+
+    def _await_response(self, waiter: dict[str, Any], command_timeout: float) -> dict[str, Any] | None:
+        """Wait for one routed result with the same watchdog the serial broker had.
+
+        Wait through the command deadline plus a short grace. Past that, keep
+        waiting only while the stream is visibly moving (some result, possibly
+        another command's, is still arriving), up to an absolute budget that
+        allows every concurrent slot one maximal frame. A silent stream past the
+        deadline is fatal to the channel, exactly as before.
+        """
+
+        event: threading.Event = waiter["event"]
+        started = time.monotonic()
+        soft_deadline = started + float(command_timeout) + self.remote_response_grace
+        absolute_deadline = soft_deadline + MAX_REMOTE_RESPONSE_TRANSFER_SECONDS * self.max_concurrent
+        while True:
+            now = time.monotonic()
+            with self._pending_lock:
+                last = self._last_progress_at
+            deadline = soft_deadline
+            if last is not None and last + self.remote_response_grace > deadline:
+                deadline = last + self.remote_response_grace
+            deadline = min(deadline, absolute_deadline)
+            if event.wait(timeout=max(0.0, deadline - now)):
+                return waiter.get("response")
+            now = time.monotonic()
+            with self._pending_lock:
+                last = self._last_progress_at
+            moving = last is not None and now - last < self.remote_response_grace
+            if now >= absolute_deadline or not moving:
+                # Record the reason before killing the transport, so the reader's
+                # EOF does not replace it with a vaguer one.
+                self._fail(
+                    "persistent remote response made no progress or exceeded its size-scaled deadline; "
+                    "transport stopped"
+                )
+                self._terminate_transport(timeout=1.0)
+                return None
+
+    def _acquire_slot(self, client: socket.socket) -> bool:
+        """Wait for a free command slot; give up if the caller left or the broker is ending."""
+
+        while True:
+            if self._slots.acquire(timeout=0.25):
+                if self._stop_requested or self._failure is not None:
+                    self._slots.release()
+                    return False
+                return True
+            if self._stop_requested or self._failure is not None:
+                return False
+            if self._local_caller_disconnected(client):
+                return False
+
+    def _serve_client(self, client: socket.socket, remote_in: BinaryIO) -> None:
+        """Thread body for one local connection."""
+
+        try:
+            with client:
+                self._handle_client(client, remote_in)
+        except Exception as exc:  # noqa: BLE001 - one caller must never take the daemon down
+            if isinstance(exc, _O2BrokerTransportError):
+                self._fail(str(exc))
+        finally:
+            self._client_threads.release()
+
+    def _handle_client(self, client: socket.socket, remote_in: BinaryIO, remote_out: BinaryIO | None = None) -> None:
+        """Handle one local request, forwarding only validated exec frames.
+
+        Each local connection is served on its own thread. Pings and stops are
+        answered at once, even while commands run, and up to
+        ``max_concurrent`` exec requests share the one SSH channel, their
+        results routed back by request id.
+        """
+
+        # One same-user process must not be able to hold a handler forever by
+        # sending only a frame prefix. The timeout covers receipt of the first
+        # and only local request; command execution has its own remote deadline
+        # after the explicit dispatch acknowledgement.
         try:
             request = read_frame(_DeadlineSocketReader(client, self.local_request_timeout))
         except (OSError, BrokerProtocolError):
@@ -1297,12 +1482,14 @@ class BrokerServer:
             return
 
         # Local responses are also bounded so an acknowledged caller that stops
-        # reading a large result cannot wedge later clients. This deadline does
+        # reading a large result cannot wedge its handler. This deadline does
         # not govern or interrupt the remote command itself.
         client.settimeout(self.local_request_timeout)
         with client.makefile("wb", buffering=0) as local:
             request_type = request.get("type")
             if request_type == "ping":
+                with self._pending_lock:
+                    running = len(self._in_flight_by_id)
                 with suppress(OSError, BrokerProtocolError):
                     write_frame(
                         local,
@@ -1312,32 +1499,28 @@ class BrokerServer:
                             "pid": os.getpid(),
                             "ssh_pid": self.transport.pid if self.transport else None,
                             "commands_completed": self._commands_completed,
+                            "in_flight": running,
+                            "max_concurrent": self.max_concurrent,
                         },
                     )
                 return
             if request_type == "stop":
-                # A stop can wait behind a long serialized command. By default a
-                # caller whose local deadline expires has its request cancelled,
-                # so a stop reported as failed does not shut the shared broker
-                # down minutes later. A forced stop opts out of exactly that: it
-                # is the only way to retire a busy broker, since a busy daemon
-                # cannot reach any request until its command ends, and discarding
-                # it here is what left o2_stop_broker unable to do so. Forced or
-                # not, the in-flight command is never abandoned.
-                if bool(request.get("force")):
-                    self._stop_requested = True
-                    self._write_state("stopping", stop_reason=str(request.get("reason") or "forced local request"))
-                    with suppress(OSError, BrokerProtocolError):
-                        write_frame(local, {"type": "stopping", "pid": os.getpid()})
-                    return
-                if self._local_caller_disconnected(client):
-                    return
+                # Stops are answered immediately now that commands no longer
+                # block the accept loop. Dispatch of new commands ends at once;
+                # commands already running are never abandoned: the daemon
+                # waits for their results (or their watchdog) before closing
+                # the channel.
                 try:
                     write_frame(local, {"type": "stopping", "pid": os.getpid()})
                 except (OSError, BrokerProtocolError):
-                    return
+                    if not bool(request.get("force")):
+                        return
                 self._stop_requested = True
-                self._write_state("stopping", stop_reason=str(request.get("reason") or "local request"))
+                reason = str(
+                    request.get("reason") or ("forced local request" if request.get("force") else "local request")
+                )
+                with self._state_lock, suppress(OSError):
+                    self._write_state("stopping", stop_reason=reason)
                 return
             if request_type != "exec":
                 with suppress(OSError, BrokerProtocolError):
@@ -1362,159 +1545,164 @@ class BrokerServer:
                 and valid_timeout
                 and valid_stdin
             )
+            if valid_request:
+                with self._pending_lock:
+                    valid_request = request_id not in self._in_flight_by_id
             if not valid_request:
                 with suppress(OSError, BrokerProtocolError):
                     write_frame(local, {"type": "error", "error": "invalid_request"})
                 return
             # The client enforces this ceiling too, but a client-side guard binds
-            # only the callers that carry it. Every already-running MCP process
-            # keeps its previous client until restarted, and the protocol still
-            # permits seven days, so the daemon -- the one component every caller
-            # shares -- has to be where a workstation-wide bound actually holds.
-            #
-            # Shorten the deadline rather than refuse. A refusal has no wire form
-            # an older client reads correctly: it recognizes only `policy_denied`
-            # and classifies anything else as a command that may already have
-            # run, so refusing would tell exactly the callers this guard exists
-            # for not to retry something that never left the workstation. A
-            # clamp serves the request, holds the channel no longer than the
-            # ceiling, and is reported in stderr rather than silently.
+            # only the callers that carry it, so the daemon -- the one component
+            # every caller shares -- is where a workstation-wide bound holds.
+            # Shorten the deadline rather than refuse: older clients read any
+            # refusal other than `policy_denied` as a command that may have run.
             clamped_from: float | None = None
             if request_timeout is None:
-                # A deadline-free request is the one shape that can wedge this
-                # daemon outright: the result read below has no watchdog for it,
-                # so a helper that never replies blocks the shared channel with
-                # nothing to time out. The protocol still carries JSON null, but
-                # the daemon will not honour it as unbounded.
                 clamped_from = math.inf
                 request_timeout = MAX_COMMAND_TIMEOUT_SECONDS
             elif float(request_timeout) > MAX_COMMAND_TIMEOUT_SECONDS:
                 clamped_from = float(request_timeout)
                 request_timeout = MAX_COMMAND_TIMEOUT_SECONDS
-            # Never forward caller-owned container structure. Rebuilding the
-            # exact wire object keeps local/remote validation independent of
-            # JSON parser recursion behavior across Python versions.
+            # Never forward caller-owned container structure.
             remote_request = {key: request[key] for key in expected_keys}
             if clamped_from is not None:
                 remote_request["timeout_seconds"] = MAX_COMMAND_TIMEOUT_SECONDS
 
-            # The client checks policy before connecting, while this second gate
-            # blocks hand-crafted local socket requests that try to bypass the
-            # MCP layer. Holding the policy mutex through the remote frame write
-            # also linearizes a concurrent disable: it either prevents this
-            # command or observes a command that was already launched.
-            try:
-                with self.policy.serialize_reuse_launch():
-                    # This acknowledgement is the execution boundary. If a
-                    # queued caller has disconnected, do not forward its frame;
-                    # otherwise it could perform a mutation after reporting a
-                    # local timeout and invite a dangerous retry.
-                    if self._local_caller_disconnected(client):
-                        return
-                    try:
-                        write_frame(local, {"type": "dispatched", "id": request["id"]})
-                    except (OSError, BrokerProtocolError):
-                        return
-                    # The acknowledgement is also where this command starts
-                    # owning the channel, and the remote frame write below can
-                    # take seconds for a large stdin. Record it in memory here,
-                    # with no receipt I/O under the policy mutex, so measured
-                    # occupancy covers that write and a write that fails after
-                    # acknowledgement is still attributed to this command.
-                    dispatched_at = self.clock()
-                    # Epoch timestamps are what an operator reads, but they are
-                    # not a safe basis for a duration: an NTP or manual step
-                    # during a long command would inflate the occupancy metric
-                    # or collapse it to zero. Measure elapsed time the way every
-                    # other deadline in this daemon does.
-                    # Occupancy is computed entirely inside this process, so it
-                    # uses the ordinary monotonic clock. The published reading is
-                    # subtracted by a different process and must therefore name
-                    # its clock; it is absent when that clock is unavailable.
-                    dispatched_monotonic = time.monotonic()
-                    dispatched_shared = _interprocess_monotonic()
-                    in_flight = {
-                        "request_id": request_id,
-                        "command": _command_fingerprint(request["command"]),
-                        "timeout_seconds": request_timeout,
-                        "dispatched_at": dispatched_at,
-                    }
-                    if dispatched_shared is not None:
-                        in_flight["dispatched_clock_monotonic"] = dispatched_shared
-                    self._in_flight = in_flight
-                    self._write_remote_frame_with_deadline(remote_in, remote_request)
-            except O2PolicyError as exc:
-                with suppress(OSError, BrokerProtocolError):
-                    write_frame(local, {"type": "error", "error": "policy_denied", "message": str(exc)})
+            if not self._acquire_slot(client):
+                if self._stop_requested or self._failure is not None:
+                    # Nothing was sent, so this refusal is retry-safe.
+                    with suppress(OSError, BrokerProtocolError):
+                        write_frame(
+                            local, {"type": "error", "error": "broker_stopping", "message": "The broker is stopping."}
+                        )
                 return
-            except (OSError, BrokerProtocolError) as exc:
-                raise _O2BrokerTransportError(f"persistent remote stream failed: {exc}") from exc
-            # Publish the dispatched command. No ping can be answered until it
-            # finishes, so this receipt is the only local evidence of what the
-            # channel is doing.
-            #
-            # This lands after the remote frame write, so another process still
-            # reads `busy: false` for the duration of that write. Moving it
-            # earlier would put an unbounded fsync inside
-            # ``serialize_reuse_launch``, whose contract excludes unrelated
-            # preparation and whose hold time is deliberately bounded by
-            # explicit deadlines so an incident disable stays responsive. The
-            # window is bounded by the write deadline, a write that fails inside
-            # it is still attributed by the terminal receipt, and the occupancy
-            # metric already covers it because timing starts at the
-            # acknowledgement above.
-            #
-            # Publishing is diagnostic, so a transient filesystem failure must
-            # not abort a command that is already running remotely; a directory
-            # that no longer validates as owner-only is a security condition,
-            # not a diagnostic one, and is deliberately left to fail closed.
-            with suppress(OSError):
-                self._write_state("ready", in_flight=in_flight)
-            response = self._read_remote_frame_with_deadline(remote_out, request_timeout)
-            if response.get("id") != request.get("id"):
-                raise _O2BrokerTransportError("remote response id does not match the serialized request")
-            self._commands_completed += 1
-            completed_at = self.clock()
-            # ``_write_state`` accumulates keys across writes, so the in-flight
-            # record must be cleared explicitly rather than left to expire.
-            self._in_flight = None
-            with suppress(OSError):
-                self._write_state(
-                    "ready",
-                    last_command_at=completed_at,
-                    in_flight=None,
-                    last_command={
-                        **{key: value for key, value in in_flight.items() if key != "dispatched_clock_monotonic"},
-                        "completed_at": completed_at,
-                        # Broker-observed occupancy: how long this command held the
-                        # sole serialized channel, which is what starves other
-                        # callers. The remote helper's own measurement is recorded
-                        # beside it rather than in place of it.
-                        "duration_seconds": max(0.0, time.monotonic() - dispatched_monotonic),
-                        "remote_duration_seconds": _receipt_number(response.get("duration_seconds")),
-                        "returncode": _receipt_returncode(response.get("returncode")),
-                        "timed_out": bool(response.get("timed_out", False)),
-                        "stdout_truncated": bool(response.get("stdout_truncated", False)),
-                        "stderr_truncated": bool(response.get("stderr_truncated", False)),
-                    },
+            try:
+                self._dispatch_and_reply(
+                    client, local, request, remote_request, remote_in, request_timeout, clamped_from
                 )
-            if clamped_from is not None:
-                # Say it where a caller already looks for notes the broker adds,
-                # alongside the truncation notices, so the shortened deadline is
-                # visible rather than inferred from an early timeout.
-                requested = "no deadline" if math.isinf(clamped_from) else f"{clamped_from:.0f}s"
-                note = (
-                    f"command deadline reduced from {requested} to "
-                    f"{MAX_COMMAND_TIMEOUT_SECONDS:.0f}s by the workstation ceiling on how long one command may "
-                    "hold the shared serialized channel"
-                )
-                existing = response.get("stderr")
-                response["stderr"] = f"{existing}\n{note}" if isinstance(existing, str) and existing else note
-            # A caller may time out or close while its remote command continues.
-            # The result has already been drained, so losing only the local reply
-            # must not tear down the healthy shared channel.
+            finally:
+                self._slots.release()
+
+    def _dispatch_and_reply(
+        self,
+        client: socket.socket,
+        local: BinaryIO,
+        request: dict[str, Any],
+        remote_request: dict[str, Any],
+        remote_in: BinaryIO,
+        request_timeout: float,
+        clamped_from: float | None,
+    ) -> None:
+        request_id = request["id"]
+        waiter: dict[str, Any] = {"event": threading.Event()}
+        # The client checks policy before connecting, while this second gate
+        # blocks hand-crafted local socket requests that try to bypass the
+        # MCP layer. Holding the policy mutex through the remote frame write
+        # also linearizes a concurrent disable: it either prevents this command
+        # or observes a command that was already launched. The mutex is a
+        # per-open flock, so it also serializes frame writes across threads.
+        try:
+            with self.policy.serialize_reuse_launch():
+                # This acknowledgement is the execution boundary. If the caller
+                # has disconnected, do not forward its frame; otherwise it could
+                # perform a mutation after reporting a local timeout and invite
+                # a dangerous retry.
+                if self._local_caller_disconnected(client):
+                    return
+                if self._failure is not None or self._stop_requested:
+                    with suppress(OSError, BrokerProtocolError):
+                        write_frame(
+                            local, {"type": "error", "error": "broker_stopping", "message": "The broker is stopping."}
+                        )
+                    return
+                try:
+                    write_frame(local, {"type": "dispatched", "id": request_id})
+                except (OSError, BrokerProtocolError):
+                    return
+                dispatched_at = self.clock()
+                dispatched_monotonic = time.monotonic()
+                dispatched_shared = _interprocess_monotonic()
+                in_flight = {
+                    "request_id": request_id,
+                    "command": _command_fingerprint(request["command"]),
+                    "timeout_seconds": request_timeout,
+                    "dispatched_at": dispatched_at,
+                }
+                if dispatched_shared is not None:
+                    in_flight["dispatched_clock_monotonic"] = dispatched_shared
+                # Register before writing so the reader can route a fast result.
+                with self._pending_lock:
+                    self._pending[request_id] = waiter
+                    self._in_flight_by_id[request_id] = in_flight
+                with self._remote_write_lock:
+                    self._write_remote_frame_with_deadline(remote_in, remote_request)
+        except O2PolicyError as exc:
             with suppress(OSError, BrokerProtocolError):
-                write_frame(local, response)
+                write_frame(local, {"type": "error", "error": "policy_denied", "message": str(exc)})
+            return
+        except _O2BrokerTransportError as exc:
+            self._fail(str(exc))
+            return
+        except (OSError, BrokerProtocolError) as exc:
+            self._fail(f"persistent remote stream failed: {exc}")
+            return
+        # Publish the dispatched command so other processes can name what is
+        # running. Diagnostic only: a transient filesystem failure must not
+        # abort a command that is already running remotely.
+        self._publish("ready")
+        response = self._await_response(waiter, request_timeout)
+        if response is None:
+            # Transport failed: the outcome is unknown, so send nothing and let
+            # the caller report it that way.
+            return
+        completed_at = self.clock()
+        with self._pending_lock:
+            self._commands_completed += 1
+            self._in_flight_by_id.pop(request_id, None)
+        self._publish(
+            "ready",
+            last_command_at=completed_at,
+            last_command={
+                **{key: value for key, value in in_flight.items() if key != "dispatched_clock_monotonic"},
+                "completed_at": completed_at,
+                # Broker-observed occupancy: how long this command held one of
+                # the shared slots. The remote helper's own measurement is
+                # recorded beside it rather than in place of it.
+                "duration_seconds": max(0.0, time.monotonic() - dispatched_monotonic),
+                "remote_duration_seconds": _receipt_number(response.get("duration_seconds")),
+                "returncode": _receipt_returncode(response.get("returncode")),
+                "timed_out": bool(response.get("timed_out", False)),
+                "stdout_truncated": bool(response.get("stdout_truncated", False)),
+                "stderr_truncated": bool(response.get("stderr_truncated", False)),
+            },
+        )
+        if clamped_from is not None:
+            requested = "no deadline" if math.isinf(clamped_from) else f"{clamped_from:.0f}s"
+            note = (
+                f"command deadline reduced from {requested} to "
+                f"{MAX_COMMAND_TIMEOUT_SECONDS:.0f}s by the workstation ceiling on how long one command may "
+                "hold a slot on the shared channel"
+            )
+            existing = response.get("stderr")
+            response["stderr"] = f"{existing}\n{note}" if isinstance(existing, str) and existing else note
+        # A caller may time out or close while its remote command continues.
+        # The result has already been drained, so losing only the local reply
+        # must not tear down the healthy shared channel.
+        with suppress(OSError, BrokerProtocolError):
+            write_frame(local, response)
+
+    def _drain_in_flight(self) -> None:
+        """After a stop, let running commands finish (their watchdogs bound this)."""
+
+        while True:
+            with self._pending_lock:
+                if not self._pending or self._failure is not None:
+                    return
+            if self.transport is not None and self.transport.poll() is not None:
+                self._fail(f"persistent SSH process exited with return code {self.transport.returncode}")
+                return
+            time.sleep(0.05)
 
     def serve_forever(self) -> int:
         """Run until a local stop or transport failure; never reconnect."""
@@ -1524,29 +1712,39 @@ class BrokerServer:
         try:
             self._acquire_lifetime_lock()
             remote_in, remote_out = self._start_transport()
+            threading.Thread(target=self._reader_loop, args=(remote_out,), name="o2-broker-reader", daemon=True).start()
             self._bind_listener()
             # A remote protocol hello alone is not reusable authority. Clear
             # the retry cooldown only after the local socket and trusted ready
             # receipt have both been published successfully.
             if self.grant_id is not None:
                 self.policy.finish_login_attempt(self.grant_id, outcome="success", returncode=0)
-            while not self._stop_requested:
+            while not self._stop_requested and self._failure is None:
                 assert self.listener is not None
                 assert self.transport is not None
                 if self.transport.poll() is not None:
-                    failure = f"persistent SSH process exited with return code {self.transport.returncode}"
+                    self._fail(f"persistent SSH process exited with return code {self.transport.returncode}")
                     break
                 try:
                     client, _ = self.listener.accept()
                 except socket.timeout:
                     continue
-                with client:
-                    try:
-                        self._handle_client(client, remote_in, remote_out)
-                    except _O2BrokerTransportError as exc:
-                        failure = f"broker protocol failed: {exc}"
-                        break
-            if self._stop_requested:
+                if not self._client_threads.acquire(timeout=self.local_request_timeout):
+                    # Every handler is busy: refuse this connection rather than
+                    # block pings and stops behind it.
+                    client.close()
+                    continue
+                try:
+                    threading.Thread(
+                        target=self._serve_client, args=(client, remote_in), name="o2-broker-client", daemon=True
+                    ).start()
+                except RuntimeError:
+                    self._client_threads.release()
+                    client.close()
+            if self._stop_requested and self._failure is None:
+                self._drain_in_flight()
+            failure = self._failure
+            if self._stop_requested and failure is None:
                 outcome = "stopped"
             elif failure is None:
                 failure = "broker loop ended unexpectedly"
@@ -1560,8 +1758,14 @@ class BrokerServer:
                     # The primary startup failure remains in the broker receipt;
                     # a concurrent repair/disable must not be overwritten.
                     pass
-            with suppress(O2BrokerError, OSError):
-                self._write_state("failed", error=failure, in_flight=self._in_flight)
+            commands = self._in_flight_commands()
+            with suppress(O2BrokerError, OSError), self._state_lock:
+                self._write_state(
+                    "failed",
+                    error=failure,
+                    in_flight=commands[0] if commands else self._in_flight,
+                    in_flight_commands=commands,
+                )
             return 1
         finally:
             if self.listener is not None:
@@ -1572,7 +1776,17 @@ class BrokerServer:
             if self._lock_handle is not None:
                 self._lock_handle.close()
 
-        self._write_state(outcome, stopped_at=self.clock(), error=failure, in_flight=self._in_flight)
+        # Commands whose results never came back stay named, since their
+        # callers were told the outcome is unknown and pointed here.
+        commands = self._in_flight_commands()
+        with self._state_lock:
+            self._write_state(
+                outcome,
+                stopped_at=self.clock(),
+                error=failure,
+                in_flight=commands[0] if commands else None,
+                in_flight_commands=commands,
+            )
         return 0 if outcome == "stopped" else 1
 
 
@@ -1609,6 +1823,14 @@ def _validate_launch_payload(payload: Any) -> dict[str, Any]:
     startup_timeout = payload.get("startup_timeout")
     if not _is_bounded_positive_timeout(startup_timeout):
         raise O2BrokerStartupError("broker launch startup_timeout must be finite and positive")
+    # Absent from launchers older than concurrent dispatch: serve them serially.
+    concurrent = payload.setdefault("max_concurrent_commands", 1)
+    if (
+        isinstance(concurrent, bool)
+        or not isinstance(concurrent, int)
+        or not 1 <= concurrent <= MAX_CONCURRENT_COMMANDS_LIMIT
+    ):
+        raise O2BrokerStartupError("broker launch max_concurrent_commands must be a small positive integer")
     return payload
 
 
@@ -1679,6 +1901,7 @@ def main(argv: list[str] | None = None) -> int:
             grant_id=payload["grant_id"],
             ack_fd=args.ack_fd,
             startup_timeout=float(payload["startup_timeout"]),
+            max_concurrent=int(payload["max_concurrent_commands"]),
         )
         _install_signal_handlers(server)
         return server.serve_forever()

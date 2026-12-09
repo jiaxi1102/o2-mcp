@@ -48,6 +48,22 @@ MAX_STDIN_BYTES = 1 * 1024 * 1024
 # therefore keeps even worst-case escaped stdout+stderr below the 16-MiB frame.
 MAX_OUTPUT_BYTES = 1 * 1024 * 1024
 MAX_STARTUP_PREAMBLE_BYTES = 64 * 1024
+# How many logical commands one persistent session may run at once. They share
+# the single already-authorized SSH channel (framed and tagged by request id), so
+# concurrency never opens a new channel or login. Bounded so agents cannot turn
+# the session into a login-node fork bomb.
+DEFAULT_MAX_CONCURRENT_COMMANDS = 4
+MAX_CONCURRENT_COMMANDS_LIMIT = 16
+# Programs that open a second SSH connection from the login node. O2 answers
+# that hop (to the transfer node or another login node) with a Duo call to the
+# owner, so commands run with stubs for these first on PATH.
+SECOND_HOP_PROGRAMS = ("ssh", "scp", "sftp", "slogin", "sshfs")
+SECOND_HOP_STUB = """#!/bin/sh
+echo "o2-mcp: refused to run $(basename "$0"): O2 asks for Duo when a login node opens another SSH \
+connection, so this session blocks second hops. Copy between paths on O2 with cp or a local rsync, \
+or move data in a Slurm job (jobs reach the transfer node without Duo)." >&2
+exit 126
+"""
 
 
 class BrokerProtocolError(RuntimeError):
@@ -173,15 +189,35 @@ def write_frame(stream: BinaryIO, payload: Mapping[str, Any], *, max_bytes: int 
     stream.flush()
 
 
-def remote_helper_source() -> str:
+def remote_helper_source(
+    *,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT_COMMANDS,
+    refuse_second_hop: bool = True,
+) -> str:
     """Return the auditable remote program used by the persistent SSH session.
 
     The helper captures command stdout/stderr so those bytes never mix with the
-    framing stream. Commands are intentionally serialized: this MVP optimizes
-    the authentication boundary, not concurrent scheduling on a login node.
-    A bounded response prevents one noisy command from exhausting the local MCP
+    framing stream. Up to ``max_concurrent`` commands run at once; each result
+    frame carries its request id and frames are written whole under one lock,
+    so results may return in any order without ever interleaving bytes. A
+    bounded response prevents one noisy command from exhausting the local MCP
     process or corrupting the next frame.
+
+    With ``refuse_second_hop`` every command runs with a private directory of
+    refusing ``ssh``/``scp``/``sftp``/``slogin``/``sshfs`` stubs first on
+    ``PATH``. That catches what a text scan of the command cannot (``\\ssh``,
+    scripts and tools that call ssh themselves, rsync to ``host:path``); only an
+    absolute ``/usr/bin/ssh`` still gets through. If the stubs cannot be created
+    the helper still starts, so a full ``/tmp`` cannot cost a Duo call, and says
+    so on stderr (the broker log).
     """
+
+    if (
+        isinstance(max_concurrent, bool)
+        or not isinstance(max_concurrent, int)
+        or not 1 <= max_concurrent <= MAX_CONCURRENT_COMMANDS_LIMIT
+    ):
+        raise ValueError(f"max_concurrent must be a whole number from 1 to {MAX_CONCURRENT_COMMANDS_LIMIT}")
 
     # Keep constants literal in the generated program. Importing ``o2mcp`` on
     # the remote host would require a deployment step and could silently select
@@ -207,6 +243,12 @@ def remote_helper_source() -> str:
         MAX_TIMEOUT_SECONDS = {MAX_TIMEOUT_SECONDS}
         MAX_STDIN_BYTES = {MAX_STDIN_BYTES}
         MAX_OUTPUT_BYTES = {MAX_OUTPUT_BYTES}
+        MAX_CONCURRENT = {max_concurrent}
+        REFUSE_SECOND_HOP = {bool(refuse_second_hop)!r}
+        SECOND_HOP_PROGRAMS = {SECOND_HOP_PROGRAMS!r}
+        SECOND_HOP_STUB = {SECOND_HOP_STUB!r}
+        WRITE_LOCK = threading.Lock()
+        SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT)
 
         def read_exact(size):
             chunks = []
@@ -243,8 +285,33 @@ def remote_helper_source() -> str:
             body = json.dumps(payload, ensure_ascii=False, separators=(\",\", \":\")).encode(\"utf-8\")
             if not body or len(body) > MAX_FRAME_BYTES:
                 raise ValueError(\"response frame exceeds protocol limit\")
-            write_all(FRAME_MAGIC + struct.pack(\"!I\", len(body)) + body)
-            sys.stdout.buffer.flush()
+            # Concurrent commands finish in any order; one lock keeps every
+            # frame contiguous on the single stream.
+            with WRITE_LOCK:
+                write_all(FRAME_MAGIC + struct.pack(\"!I\", len(body)) + body)
+                sys.stdout.buffer.flush()
+
+        def install_hop_stubs():
+            import atexit
+            import shutil
+            import tempfile
+
+            try:
+                path = tempfile.mkdtemp(prefix=\"o2mcp-nohop-\")
+                for name in SECOND_HOP_PROGRAMS:
+                    stub = os.path.join(path, name)
+                    with open(stub, \"w\") as handle:
+                        handle.write(SECOND_HOP_STUB)
+                    os.chmod(stub, 0o700)
+                os.chmod(path, 0o700)
+            except OSError as exc:
+                sys.stderr.write(\"o2-mcp helper: second-hop stubs unavailable: \" + str(exc) + \"\\n\")
+                sys.stderr.flush()
+                return None
+            atexit.register(shutil.rmtree, path, True)
+            return path
+
+        HOP_STUB_DIR = install_hop_stubs() if REFUSE_SECOND_HOP else None
 
         def utf8_text_within_limit(value, max_bytes, allow_empty=False):
             if not isinstance(value, str) or (not value and not allow_empty):
@@ -311,6 +378,10 @@ def remote_helper_source() -> str:
             # or slow profile from contaminating every logical command.
             command_env = os.environ.copy()
             command_env.pop(\"BASH_ENV\", None)
+            if HOP_STUB_DIR:
+                command_env[\"PATH\"] = HOP_STUB_DIR + os.pathsep + command_env.get(\"PATH\", \"\")
+                # rsync finds its remote shell through PATH only when it names a bare program.
+                command_env[\"RSYNC_RSH\"] = \"ssh\"
             try:
                 process = subprocess.Popen(
                     [\"/bin/bash\", \"--noprofile\", \"--norc\", \"-c\", command],
@@ -388,6 +459,30 @@ def remote_helper_source() -> str:
                 stderr_truncated,
             )
 
+        def serve_one(request_id, command, stdin_text, timeout):
+            with SLOTS:
+                started = time.monotonic()
+                returncode, stdout, stderr, timed_out, stdout_truncated, stderr_truncated = run_bounded(
+                    command, stdin_text, timeout
+                )
+                duration = time.monotonic() - started
+            response = {{
+                "type": "result",
+                "id": request_id,
+                "returncode": returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "timed_out": timed_out,
+                "duration_seconds": duration,
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+            }}
+            try:
+                write_frame(response)
+            except (OSError, ValueError):
+                # The stream is gone; the reading loop sees EOF and exits.
+                pass
+
         write_frame({{"type": "hello", "protocol": PROTOCOL_VERSION}})
         while True:
             try:
@@ -412,21 +507,11 @@ def remote_helper_source() -> str:
             if not valid_command or not valid_timeout or not valid_stdin:
                 write_frame({{"type": "error", "id": request_id, "error": "invalid_request"}})
                 continue
-            started = time.monotonic()
-            returncode, stdout, stderr, timed_out, stdout_truncated, stderr_truncated = run_bounded(
-                command, stdin_text, None if timeout is None else float(timeout)
+            worker = threading.Thread(
+                target=serve_one,
+                args=(request_id, command, stdin_text, None if timeout is None else float(timeout)),
+                daemon=True,
             )
-            response = {{
-                "type": "result",
-                "id": request_id,
-                "returncode": returncode,
-                "stdout": stdout,
-                "stderr": stderr,
-                "timed_out": timed_out,
-                "duration_seconds": time.monotonic() - started,
-                "stdout_truncated": stdout_truncated,
-                "stderr_truncated": stderr_truncated,
-            }}
-            write_frame(response)
+            worker.start()
         """
     )

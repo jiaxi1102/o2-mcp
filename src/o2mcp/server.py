@@ -301,9 +301,9 @@ class RunInput(BaseModel):
     timeout_seconds: float = Field(
         default=30.0,
         description=(
-            "Command timeout in seconds, default 30, capped at 60. The channel is shared and serialized by every MCP "
-            "process on this workstation, so this is how long one command may block every other caller "
-            "from doing anything at all. A minute is ample for inspecting state, and deliberately will "
+            "Command timeout in seconds, default 30, capped at 60. The channel is shared by every MCP process on "
+            "this workstation and runs only a few commands at once, so this is how long one command may hold "
+            "one of those few slots. A minute is ample for inspecting state, and deliberately will "
             "not accommodate waiting: do not sleep, poll, or hold a foreground srun inside a command. "
             "Work that takes longer belongs in a submitted job -- o2_submit_job, then o2_job_status or "
             "o2_squeue polled from here, each holding the channel for under a second per check."
@@ -814,15 +814,14 @@ async def o2_exec(params: RunInput) -> str:
     running — start one first with o2_start_broker. Returns JSON with
     returncode/stdout/stderr.
 
-    That channel is serialized and shared by every MCP process on this
-    workstation, so one command occupies it for all of them, and the broker
-    cannot answer a status ping while it runs. Do not wait inside a command: a
-    remote sleep, a `while ... squeue` poll, or any other blocking wait holds
-    the shared channel for its full duration and needs a long timeout_seconds
-    that starves every other caller. Poll from here instead — submit with
+    That channel is shared by every MCP process on this workstation and runs
+    only a few commands at once (4 by default), so each command holds one of
+    those slots for all of them. Do not wait inside a command: a remote sleep,
+    a `while ... squeue` poll, or any other blocking wait holds a slot for its
+    full duration and needs a long timeout_seconds that starves other callers. Poll from here instead — submit with
     o2_submit_job, then call o2_job_status or o2_squeue repeatedly, which
-    releases the channel between checks. When a caller is blocked behind a
-    long command, o2_local_status names that command and its elapsed time.
+    releases the slot between checks. When callers are blocked behind long
+    commands, o2_local_status names them and their elapsed time.
     """
 
     def work() -> dict[str, Any]:

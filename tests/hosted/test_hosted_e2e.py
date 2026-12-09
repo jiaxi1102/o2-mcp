@@ -157,6 +157,28 @@ def test_owner_connect_then_agents_share_one_session(hosted):
     assert result["ok"] is True and result["stdout"] == "hosted"
     refused = _tool(client, "o2_exec", {"params": {"command": "ssh o2-transfer ls"}})
     assert refused["error"] == "second_hop_refused"
+    # What the text guard misses, the stubs on the session's PATH refuse on O2's side.
+    escaped = _tool(client, "o2_exec", {"params": {"command": "\\ssh o2-transfer ls"}})
+    assert escaped["returncode"] == 126 and "asks for Duo" in escaped["stderr"]
+
+    # The owner's one login serves several agents' commands at once.
+    import threading
+
+    timings: list[float] = []
+
+    def run_one() -> None:
+        started = time.monotonic()
+        assert LocalHelperConnection().run("sleep 1; printf x", timeout=10).stdout == "x"
+        timings.append(time.monotonic() - started)
+
+    started = time.monotonic()
+    workers = [threading.Thread(target=run_one) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+    assert len(timings) == 3 and time.monotonic() - started < 2.5, "commands were serialized"
+    assert controller.status()["last_login_attempt"]["started_at"] == status["last_login_attempt"]["started_at"]
 
     # A second Connect while connected is a local no-op: no second login attempt.
     page = _owner_action(client, csrf, "connect")
@@ -245,12 +267,29 @@ def test_oauth_consent_flow_issues_rotating_tokens(hosted):
     assert replay.status_code == 400
 
 
-def test_passphrase_failures_lock_consent_and_owner_console(hosted):
+def test_passphrase_failures_lock_only_the_client_that_made_them(hosted):
     client, _ = hosted
+    stranger = {"Fly-Client-IP": "203.0.113.7"}
+    owner = {"Fly-Client-IP": "198.51.100.20"}
     for _ in range(5):
-        assert client.post("/owner/login", data={"passphrase": "wrong wrong wrong"}).status_code == 401
-    locked = client.post("/owner/login", data={"passphrase": PASSPHRASE})
-    assert locked.status_code == 429
+        response = client.post("/owner/login", data={"passphrase": "wrong wrong wrong"}, headers=stranger)
+        assert response.status_code == 401
+    assert client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=stranger).status_code == 429
+
+    # The owner, from another address, can still sign in and press Connect/Pause/Disconnect.
+    signed_in = client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=owner)
+    assert signed_in.status_code == 303 and "o2_owner" in signed_in.cookies
+
+
+def test_ipv6_failures_are_counted_per_64(hosted):
+    client, _ = hosted
+    for host in range(5):
+        headers = {"Fly-Client-IP": f"2001:db8:1:2::{host + 1:x}"}
+        assert client.post("/owner/login", data={"passphrase": "wrong wrong wrong"}, headers=headers).status_code == 401
+    rotated = {"Fly-Client-IP": "2001:db8:1:2::ffff"}
+    assert client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=rotated).status_code == 429
+    elsewhere = {"Fly-Client-IP": "2001:db8:9:9::1"}
+    assert client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=elsewhere).status_code == 303
 
 
 class FailingTransportConnection(LocalHelperConnection):

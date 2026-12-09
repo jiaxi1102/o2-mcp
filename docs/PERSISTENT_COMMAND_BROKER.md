@@ -22,8 +22,8 @@ flowchart LR
     TD -->|"framed JSON"| TS["one transfer-host SSH session"]
     LS --> LR["embedded remote helper"]
     TS --> TR["embedded remote helper"]
-    LR --> LX["serialized bash -c commands"]
-    TR --> TX["serialized bash -c commands"]
+    LR --> LX["up to 4 concurrent bash -c commands"]
+    TR --> TX["up to 4 concurrent bash -c commands"]
 ```
 
 Starting either role-specific broker is an authentication boundary. It consumes
@@ -88,8 +88,12 @@ failed request. The helper executes
 the one SSH session, so per-command login profiles cannot add banners or consume
 timeouts. It concurrently drains both output streams while retaining bounded
 prefixes, and returns the same id, return code, duration, timeout flag, and
-truncation flags. Commands are serialized within each broker so responses cannot
-be reordered.
+truncation flags. Up to `max_concurrent` commands (default 4, configured by
+`O2_BROKER_MAX_CONCURRENT_COMMANDS`) run at once on worker threads; each result
+frame carries its request id and is written whole under one lock, and the
+daemon's single reader thread routes it to the caller that sent it. Results may
+therefore return in any order but never interleave. A response whose id
+matches no dispatched request desynchronizes the stream and ends the channel.
 
 The frame limit is 16 MiB. Stdout and stderr retain at most 1 MiB each; later
 bytes are drained and discarded rather than accumulated in memory. A remote
@@ -101,8 +105,8 @@ stops responding, the daemon terminates and unpublishes the sole transport. The
 dispatched outcome remains unknown and is never retried automatically.
 
 The local client first waits for a `dispatched` acknowledgement, which the daemon
-writes only when the request reaches the serialized execution boundary and the
-policy still permits it. Queue delay does not consume the command's remote
+writes only when the request gets a free command slot and the policy still
+permits it. Queue delay does not consume the command's remote
 timeout. A caller that disconnects before acknowledgement is cancelled locally;
 if the result stream is lost after acknowledgement, the MCP reports
 `broker_outcome_unknown` with `retry_safe=false` instead of inviting an unsafe
@@ -270,13 +274,12 @@ automatic retry.
 
 ### Command observability
 
-The daemon serializes local clients over one channel, so it cannot answer a
-ping while a command is running. Any command slower than the ping deadline
-therefore makes a healthy broker report `responsive: false`, which on its own
-is indistinguishable from a daemon that has stopped serving. The receipt
-carries the missing half of that picture:
+The daemon serves each local connection on its own thread, so it answers pings
+and stops while commands run, and the pong reports how many are running
+(`in_flight`) and the slot count (`max_concurrent`). The receipt names them:
 
-- `in_flight` names the command currently holding the channel (`request_id`,
+- `in_flight_commands` lists every running command; `in_flight` stays the
+  oldest of them for older readers. Each entry names (`request_id`,
   bounded command fingerprint, requested `timeout_seconds`, `dispatched_at`)
   and is `null` whenever the channel is idle. It is written before the daemon
   waits for a result and is retained by the terminal receipt, so a daemon that
@@ -287,13 +290,12 @@ carries the missing half of that picture:
   `timed_out`, and truncation flags. Remote-reported numbers are filtered to
   finite, plausibly sized values before they reach a file later readers must
   still parse.
-- `local_status` consults that record only when the ping went unanswered, and
-  then reports `busy` and `busy_for_seconds` so the caller learns which command
-  is responsible instead of only that no answer arrived. A successful pong
-  reports `busy: false` regardless of the record: a serialized daemon can only
-  answer between commands, so a pong is positive proof that nothing occupies
-  the channel, and it retires an `in_flight` entry that a suppressed
-  best-effort write would otherwise leave standing. A terminal receipt keeps
+- `local_status` reports `busy`, `running_commands` and `busy_for_seconds`
+  (for the oldest command) when the pong says commands are running, or when
+  the ping went unanswered (an older, serialized daemon). A pong reporting zero
+  running commands is positive proof that nothing occupies the channel, and it
+  retires an `in_flight` entry that a suppressed best-effort write would
+  otherwise leave standing. A terminal receipt keeps
   its `in_flight` record for forensics but is never reported as busy.
 - `duration_seconds` is measured with `time.monotonic()`, like every other
   deadline in the daemon, so an NTP or manual wall-clock step during a long

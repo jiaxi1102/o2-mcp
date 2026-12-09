@@ -4,8 +4,9 @@
 with Connect, Pause, Resume and Disconnect buttons. A sign-in lasts 30 minutes
 in an HttpOnly, SameSite=Strict cookie held only in memory (a restart signs the
 owner out), and every action also carries a per-sign-in CSRF token. Wrong
-passphrases share the OAuth consent limiter: five failures in five minutes lock
-both pages for the rest of the window.
+passphrases are counted per client address, separately from the OAuth consent
+page: five failures in five minutes lock only the address that made them, so a
+stranger cannot lock the owner out of Connect, Pause or Disconnect.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from o2mcp.hosted.oauth import SlidingWindow, secret_equal, sha256_hex
+from o2mcp.hosted.oauth import PassphraseLimiter, client_key, secret_equal, sha256_hex
 from o2mcp.hosted.session import O2SessionController
 
 COOKIE = "o2_owner"
@@ -44,13 +45,13 @@ class OwnerConsole:
         *,
         controller: O2SessionController,
         passphrase: str,
-        limiter: SlidingWindow,
+        limiter: PassphraseLimiter | None = None,
         secure_cookie: bool = True,
         now: Callable[[], float] = time.time,
     ) -> None:
         self._controller = controller
         self._passphrase = passphrase
-        self._limiter = limiter
+        self._limiter = limiter or PassphraseLimiter(now)
         self._secure = secure_cookie
         self._now = now
         self._sessions: dict[str, _OwnerSession] = {}
@@ -92,10 +93,11 @@ class OwnerConsole:
     async def login(self, request: Request) -> Response:
         form = await request.form()
         supplied = str(form.get("passphrase") or "")
-        if self._limiter.blocked():
+        client = client_key(request)
+        if self._limiter.blocked(client):
             return self._login_page(429, "Too many failed attempts. Wait a few minutes and try again.")
         if not supplied or not secret_equal(supplied, self._passphrase):
-            self._limiter.record()
+            self._limiter.record(client)
             return self._login_page(401, "That passphrase is not correct.")
         token = secrets.token_urlsafe(32)
         with self._lock:
