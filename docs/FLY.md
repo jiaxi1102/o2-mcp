@@ -59,13 +59,17 @@ You need `flyctl`, signed in (`fly auth login`). The examples use app `o2-mcp` i
 4. **Deploy.**
    ```sh
    fly deploy --ha=false
+   fly ips list --app o2-mcp     # needs a public v4/v6; egress IPs alone are not enough
    curl https://o2-mcp.fly.dev/healthz    # -> ok
    ```
+   If `fly ips list` shows no public (ingress) addresses, which happens after
+   `allocate-egress`, add them and retry: `fly ips allocate-v4 --shared` and `fly ips allocate-v6`.
 5. **Make the key and pin O2's host keys** (no login, no Duo):
    ```sh
    fly ssh console --app o2-mcp -C "o2-mcp-hosted-admin setup --user <your HMS ID> --egress-ip <IPv4 from step 2>"
    ```
-   Leave out `--egress-ip` if you skipped step 2. It prints O2's host-key fingerprints and one
+   `fly machine exec <machine-id> "o2-mcp-hosted-admin setup ..."` works too; `setup` drops to the
+   `o2` user itself. Leave out `--egress-ip` if you skipped step 2. It prints O2's host-key fingerprints and one
    `authorized_keys` line.
 6. **Check the fingerprints** against your Mac: `ssh-keygen -lF o2.hms.harvard.edu`. If they
    differ, stop and ask HMS Research Computing.
