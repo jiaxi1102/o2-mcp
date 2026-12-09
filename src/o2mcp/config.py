@@ -157,6 +157,17 @@ class O2Config:
     globalprotect_portal: str = field(
         default_factory=lambda: os.environ.get("O2_GLOBALPROTECT_PORTAL", "vpn.hms.harvard.edu")
     )
+    # Persistent-broker keepalive. OpenSSH ends the session after
+    # ``interval * count_max`` seconds without an answer from O2, and the broker
+    # never reconnects, so that product is how long a network drop the one
+    # Duo-approved session survives. 30 s x 10 rides out about five minutes;
+    # the old 30 s x 3 ended the session (and cost the next Duo call) after 90 s.
+    broker_keepalive_interval: int = field(
+        default_factory=lambda: int(os.environ.get("O2_BROKER_KEEPALIVE_INTERVAL_SECONDS", "30"))
+    )
+    broker_keepalive_count_max: int = field(
+        default_factory=lambda: int(os.environ.get("O2_BROKER_KEEPALIVE_COUNT_MAX", "10"))
+    )
 
     def __post_init__(self) -> None:
         """Normalize and validate process-independent local authority paths.
@@ -168,6 +179,10 @@ class O2Config:
         one absolute path.
         """
 
+        for name in ("broker_keepalive_interval", "broker_keepalive_count_max"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 600:
+                raise ValueError(f"{name} must be a whole number from 1 to 600; got {value!r}")
         self.policy_file = Path(self.policy_file).expanduser()
         if not self.policy_file.is_absolute():
             raise ValueError(

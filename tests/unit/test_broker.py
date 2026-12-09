@@ -2449,6 +2449,8 @@ def test_broker_transport_is_direct_single_attempt_and_disables_helpers(tmp_path
         "ForkAfterAuthentication=no",
         "PKCS11Provider=none",
         "StdinNull=no",
+        "ServerAliveInterval=30",
+        "ServerAliveCountMax=10",
         "identityfile=/tmp/id_one",
         "identityfile=/tmp/id_two",
     } <= option_values
@@ -2457,6 +2459,22 @@ def test_broker_transport_is_direct_single_attempt_and_disables_helpers(tmp_path
     assert "stdinnull=yes" not in option_values
     assert argv[-2] == config.host_alias
     assert "python3 -u -c" in argv[-1]
+
+
+def test_broker_keepalive_rides_out_a_five_minute_drop_and_is_tunable(tmp_path, monkeypatch):
+    """The broker never reconnects, so its keepalive budget is the outage it survives."""
+
+    default = O2Config(policy_file=tmp_path / "policy.json")
+    assert default.broker_keepalive_interval * default.broker_keepalive_count_max == 300
+
+    monkeypatch.setenv("O2_BROKER_KEEPALIVE_INTERVAL_SECONDS", "20")
+    monkeypatch.setenv("O2_BROKER_KEEPALIVE_COUNT_MAX", "30")
+    tuned = O2Config(policy_file=tmp_path / "policy.json")
+    assert (tuned.broker_keepalive_interval, tuned.broker_keepalive_count_max) == (20, 30)
+
+    for bad in (0, 601, True):
+        with pytest.raises(ValueError, match="broker_keepalive_count_max"):
+            O2Config(policy_file=tmp_path / "policy.json", broker_keepalive_count_max=bad)
 
 
 def test_transfer_host_commands_use_separate_persistent_broker(tmp_path):
