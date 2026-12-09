@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "o2mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Generic HMS O2 cluster access + MCP server with a persistent framed command broker, global safety policy, Slurm tools, governed transfers, workspace hygiene, and run organization."
 requires-python = ">=3.9"
 readme = "README.md"
@@ -43,6 +43,9 @@ dev = [
 o2-mcp = "o2mcp.server:main"
 o2-mcp-keepalive = "o2mcp.keepalive:main"
 o2-mcp-policy-disable = "o2mcp.policy_cli:main"
+# Hosted (always-on, single-owner) server over streamable HTTP; needs the [o2] extra.
+o2-mcp-hosted = "o2mcp.hosted.app:main"
+o2-mcp-hosted-admin = "o2mcp.hosted.admin:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

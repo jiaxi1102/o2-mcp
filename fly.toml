@@ -1,0 +1,46 @@
+# Fly.io deployment for the hosted O2 MCP. Full runbook: docs/FLY.md.
+#   fly apps create o2-mcp
+#   fly volumes create o2_state --size 1 --region ewr --app o2-mcp
+#   fly secrets set --app o2-mcp MCP_OAUTH_PASSPHRASE='...'
+#   fly deploy --ha=false
+# Run exactly ONE machine: the O2 session, policy file and OAuth grants live on its volume,
+# and a second machine would mean a second login (a second Duo call).
+
+app = "o2-mcp"
+primary_region = "ewr"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  STATE_DIR = "/state"
+  PORT = "8080"
+  # Defense in depth; the OAuth token is the gate. "auto" accepts $FLY_APP_NAME.fly.dev.
+  MCP_ALLOWED_HOSTS = "auto"
+  O2_SSH_HOST_ALIAS = "o2"
+  O2_SSH_TRANSFER_ALIAS = "o2-transfer"
+  # Wait up to two minutes for the owner to approve the one Duo call.
+  O2_BROKER_START_TIMEOUT_SECONDS = "120"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Always on: a stopped machine drops the O2 session, and reopening it costs a Duo call.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "get"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[mounts]
+  source = "o2_state"
+  destination = "/state"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
