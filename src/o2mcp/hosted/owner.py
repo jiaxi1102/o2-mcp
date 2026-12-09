@@ -28,7 +28,7 @@ from o2mcp.hosted.session import O2SessionController
 
 COOKIE = "o2_owner"
 SESSION_TTL_SECONDS = 30 * 60
-ACTIONS = ("connect", "pause", "resume", "disconnect", "signout")
+ACTIONS = ("connect", "connect_now", "pause", "resume", "disconnect", "signout")
 
 
 @dataclass
@@ -141,6 +141,8 @@ class OwnerConsole:
         try:
             if name == "connect":
                 return self._controller.connect(approval_reference=reference)
+            if name == "connect_now":
+                return self._controller.connect(approval_reference=reference, override_cooldown=True)
             if name == "pause":
                 return self._controller.pause(reason=reference)
             if name == "resume":
@@ -195,6 +197,8 @@ dd{{margin:0}}.state{{font-size:1.4rem;font-weight:700}}</style></head><body>{bo
             "connecting": [],
             "disconnected": [("connect", "Connect (one Duo call)")],
         }[session]
+        if session == "disconnected" and status.get("login_cooldown_seconds"):
+            buttons = [*buttons, ("connect_now", "Skip cooldown and connect (one Duo call)")]
         forms = "".join(
             f'<form method="post" action="/owner/action" style="display:inline">'
             f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'

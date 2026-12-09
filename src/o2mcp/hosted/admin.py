@@ -56,6 +56,9 @@ def ssh_config_text(user: str, ssh_dir: Path, hosts: dict[str, str] = DEFAULT_HO
             f"    UserKnownHostsFile {ssh_dir / 'known_hosts'}\n"
             "    StrictHostKeyChecking yes\n"
             "    PasswordAuthentication no\n"
+            # VERBOSE puts the auth methods tried and the outcome in the broker log,
+            # so a failed Connect can be diagnosed without another Duo call.
+            "    LogLevel VERBOSE\n"
         )
     return "# Written by o2-mcp-hosted-admin setup. No Match blocks: the broker refuses them.\n" + "\n".join(blocks)
 

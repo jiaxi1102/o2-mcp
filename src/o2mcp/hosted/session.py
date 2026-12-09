@@ -84,7 +84,7 @@ class O2SessionController:
         }
 
     # -- owner actions ------------------------------------------------------------
-    def connect(self, *, approval_reference: str) -> dict[str, Any]:
+    def connect(self, *, approval_reference: str, override_cooldown: bool = False) -> dict[str, Any]:
         """Start the one Duo-approved login in the background, at most once.
 
         Returns at once; the owner approves Duo on their phone while the broker
@@ -102,6 +102,9 @@ class O2SessionController:
             if conn.broker_launch_in_progress():
                 return {"ok": False, "message": "A broker is still starting or busy. Check status again shortly."}
             try:
+                if override_cooldown:
+                    # Owner-only: the console is the sole caller that passes this.
+                    conn.policy.override_login_cooldown(approval_reference=approval_reference)
                 grant = self._issue_grant(conn, approval_reference)
             except O2PolicyError as exc:
                 return {"ok": False, "message": str(exc)}
