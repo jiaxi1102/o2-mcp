@@ -40,7 +40,9 @@ jobs:
 
   test:
     name: Tests
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which actions/setup-python has no 3.9 build for,
+    # and the stdlib core's 3.9 support is part of this package's contract.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
