@@ -140,8 +140,9 @@ deletion, promotion, archive, or any other remote mutation.
 `o2-mcp-hosted` serves these tools as a remote MCP connector (streamable HTTP + OAuth) from
 one always-on host, so cloud agents can use O2 without a laptop. Duo stays on: the owner opens
 the single shared login from a passphrase-protected console with one Duo call, agents can never
-start a login, and `o2_exec` refuses second SSH hops that O2 would challenge. Runbook and
-details: [docs/FLY.md](docs/FLY.md).
+start a login, and `o2_exec` refuses second SSH hops that O2 would challenge. Mac clients can
+use the same session, so a day of work costs one Duo call; keep the local stdio server only for
+file transfers. Runbook, details and the Mac setup: [docs/FLY.md](docs/FLY.md).
 
 ## Install
 

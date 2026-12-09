@@ -100,6 +100,28 @@ You need `flyctl`, signed in (`fly auth login`). The examples use app `o2-mcp` i
 - **Concurrency:** up to 4 commands run at once over the one session
   (`O2_BROKER_MAX_CONCURRENT_COMMANDS`, 1-16). A deploy is needed for a change.
 
+## Use the Fly session from the Mac
+
+So that a day of work costs one Duo call, point the Mac's Claude Code and Codex at the hosted
+connector for commands and Slurm, and keep the local stdio server only for file transfers.
+
+1. Rename the local server so the hosted one can take the name `o2` (agent docs and skills say
+   `mcp__o2__*`). Claude Code: `claude mcp get o2` shows the current command and env; then
+   `claude mcp remove o2 -s user` and add it back as
+   `claude mcp add -s user o2-local -e O2_POLICY_FILE=... -e O2_SSH_HOST_ALIAS=o2 -e O2_SSH_TRANSFER_ALIAS=o2-transfer -- <venv>/bin/o2-mcp`.
+   Codex: in `~/.codex/config.toml` rename `[mcp_servers.o2]` (and its `.env` table) to
+   `[mcp_servers.o2-local]`.
+2. Add the hosted connector. Claude Code:
+   `claude mcp add --transport http --scope user o2 https://o2-mcp.fly.dev/mcp`, then run `/mcp`
+   in a session and sign in (the consent page asks for the passphrase). Codex:
+   `codex mcp add o2 --url https://o2-mcp.fly.dev/mcp`, then `codex mcp login o2`.
+3. Check: `o2_session_status` on `o2` shows the owner session; `o2_local_status` on `o2-local`
+   still works and never contacts O2.
+
+What stays local: `o2_push`/`o2_pull` and the async transfers, and project servers built on the
+library, such as clock's `clock-runs`, which reuse the local broker session. Starting that local
+session is a separate Duo call, so start it only for work that needs it.
+
 ## Limits
 
 - File transfer tools are not served: the Fly disk is not reachable by agents. Move data inside
