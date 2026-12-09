@@ -245,12 +245,29 @@ def test_oauth_consent_flow_issues_rotating_tokens(hosted):
     assert replay.status_code == 400
 
 
-def test_passphrase_failures_lock_consent_and_owner_console(hosted):
+def test_passphrase_failures_lock_only_the_client_that_made_them(hosted):
     client, _ = hosted
+    stranger = {"Fly-Client-IP": "203.0.113.7"}
+    owner = {"Fly-Client-IP": "198.51.100.20"}
     for _ in range(5):
-        assert client.post("/owner/login", data={"passphrase": "wrong wrong wrong"}).status_code == 401
-    locked = client.post("/owner/login", data={"passphrase": PASSPHRASE})
-    assert locked.status_code == 429
+        response = client.post("/owner/login", data={"passphrase": "wrong wrong wrong"}, headers=stranger)
+        assert response.status_code == 401
+    assert client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=stranger).status_code == 429
+
+    # The owner, from another address, can still sign in and press Connect/Pause/Disconnect.
+    signed_in = client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=owner)
+    assert signed_in.status_code == 303 and "o2_owner" in signed_in.cookies
+
+
+def test_ipv6_failures_are_counted_per_64(hosted):
+    client, _ = hosted
+    for host in range(5):
+        headers = {"Fly-Client-IP": f"2001:db8:1:2::{host + 1:x}"}
+        assert client.post("/owner/login", data={"passphrase": "wrong wrong wrong"}, headers=headers).status_code == 401
+    rotated = {"Fly-Client-IP": "2001:db8:1:2::ffff"}
+    assert client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=rotated).status_code == 429
+    elsewhere = {"Fly-Client-IP": "2001:db8:9:9::1"}
+    assert client.post("/owner/login", data={"passphrase": PASSPHRASE}, headers=elsewhere).status_code == 303
 
 
 class FailingTransportConnection(LocalHelperConnection):

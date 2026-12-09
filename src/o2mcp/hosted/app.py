@@ -96,7 +96,6 @@ def build_app(
     console = OwnerConsole(
         controller=controller,
         passphrase=settings.owner_passphrase or "",
-        limiter=provider.passphrase_failures,
         secure_cookie=settings.public_url.startswith("https://"),
     )
     for route in console.routes():

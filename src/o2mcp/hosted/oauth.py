@@ -3,8 +3,10 @@
 A Python port of the OmniFocus Fly connector's owner OAuth design
 (``omnifocus-linux-mcp/src/fly/oauth.ts``), on the ``mcp`` SDK provider protocol:
 
-- Consent is one passphrase. Five failures in five minutes lock consent (and the
-  owner console, which shares the limiter) for the rest of the window.
+- Consent is one passphrase. Five failures in five minutes from one client
+  address lock consent for that address for the rest of the window; other
+  addresses (the owner's) are unaffected until a much larger all-clients
+  backstop trips. The owner console keeps its own, separate counts.
 - Dynamic client registration is open, because Claude and ChatGPT connectors
   self-register, but every redirect URI must be HTTPS on an allow-listed host or
   a loopback URI, and registrations are rate limited.
@@ -20,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import secrets
 import sqlite3
@@ -54,6 +57,11 @@ TXN_TTL_SECONDS = 10 * 60
 ACCESS_TOKEN_TTL_SECONDS = 60 * 60
 REFRESH_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
 PASSPHRASE_MAX_FAILURES, PASSPHRASE_WINDOW_SECONDS = 5, 5 * 60
+# All-clients backstop against guessing spread over many addresses. High enough
+# that a stranger cannot cheaply lock the owner out, low enough that a 12+
+# character passphrase stays far out of reach (~29k guesses a day at most).
+PASSPHRASE_GLOBAL_MAX_FAILURES = 100
+MAX_TRACKED_CLIENTS = 10_000
 REGISTRATION_MAX, REGISTRATION_WINDOW_SECONDS = 20, 60 * 60
 
 
@@ -109,6 +117,72 @@ class SlidingWindow:
             self._events.append(self._now())
 
 
+def client_key(request: Request) -> str:
+    """The address a passphrase failure is counted against.
+
+    On Fly, ``Fly-Client-IP`` is set by Fly's proxy to the address it accepted
+    the connection from, and the app port cannot be reached around that proxy.
+    IPv6 clients are counted per /64, since one host usually controls a whole
+    /64 and could otherwise rotate through it.
+    """
+
+    raw = (request.headers.get("fly-client-ip") or (request.client.host if request.client else "") or "").strip()
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw[:64] or "unknown"
+    if address.version == 6:
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
+
+
+class PassphraseLimiter:
+    """Per-client failure counts with an all-clients backstop.
+
+    One shared counter let anyone lock the owner out with five junk attempts
+    every five minutes. Here a client is locked only by its own failures; the
+    backstop trips only on a broad, many-address attack.
+    """
+
+    def __init__(
+        self,
+        now: Callable[[], float],
+        *,
+        per_client: int = PASSPHRASE_MAX_FAILURES,
+        global_max: int = PASSPHRASE_GLOBAL_MAX_FAILURES,
+        window_seconds: float = PASSPHRASE_WINDOW_SECONDS,
+    ) -> None:
+        self._now = now
+        self._per_client = per_client
+        self._window = window_seconds
+        self._global = SlidingWindow(global_max, window_seconds, now)
+        self._clients: dict[str, SlidingWindow] = {}
+        self._lock = threading.Lock()
+
+    def _window_for(self, key: str, *, create: bool) -> SlidingWindow | None:
+        with self._lock:
+            window = self._clients.get(key)
+            if window is None and create:
+                if len(self._clients) >= MAX_TRACKED_CLIENTS:
+                    for stale in [k for k, w in self._clients.items() if not w.blocked()]:
+                        del self._clients[stale]
+                    if len(self._clients) >= MAX_TRACKED_CLIENTS:
+                        self._clients.pop(next(iter(self._clients)))
+                window = SlidingWindow(self._per_client, self._window, self._now)
+                self._clients[key] = window
+            return window
+
+    def blocked(self, key: str) -> bool:
+        window = self._window_for(key, create=False)
+        return self._global.blocked() or (window is not None and window.blocked())
+
+    def record(self, key: str) -> None:
+        self._global.record()
+        window = self._window_for(key, create=True)
+        assert window is not None
+        window.record()
+
+
 class OwnerOAuthProvider:
     """``OAuthAuthorizationServerProvider`` with a passphrase consent page."""
 
@@ -121,7 +195,7 @@ class OwnerOAuthProvider:
         passphrase: str | None,
         static_bearer: str | None = None,
         extra_redirect_hosts: tuple[str, ...] = (),
-        passphrase_limiter: SlidingWindow | None = None,
+        passphrase_limiter: PassphraseLimiter | None = None,
         now: Callable[[], float] = time.time,
     ) -> None:
         if not passphrase and not static_bearer:
@@ -132,9 +206,7 @@ class OwnerOAuthProvider:
         self._resource_url = resource_url
         self._extra_hosts = extra_redirect_hosts
         self._now = now
-        self.passphrase_failures = passphrase_limiter or SlidingWindow(
-            PASSPHRASE_MAX_FAILURES, PASSPHRASE_WINDOW_SECONDS, now
-        )
+        self.passphrase_failures = passphrase_limiter or PassphraseLimiter(now)
         self._registrations = SlidingWindow(REGISTRATION_MAX, REGISTRATION_WINDOW_SECONDS, now)
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -272,10 +344,11 @@ through the O2 session you open from the owner console. It can never start an O2
         pending = self._pending(txn)
         if pending is None:
             return PlainTextResponse("This authorization request expired. Start again from your client.", 400)
-        if self.passphrase_failures.blocked():
+        client = client_key(request)
+        if self.passphrase_failures.blocked(client):
             return self._consent_page(429, txn, pending, "Too many failed attempts. Wait a few minutes and try again.")
         if not self._passphrase or not supplied or not secret_equal(supplied, self._passphrase):
-            self.passphrase_failures.record()
+            self.passphrase_failures.record(client)
             return self._consent_page(401, txn, pending, "That passphrase is not correct.")
         code = "o2c_" + secrets.token_urlsafe(32)
         self._execute("DELETE FROM oauth_pending WHERE id_hash = ?", (sha256_hex(txn),))
