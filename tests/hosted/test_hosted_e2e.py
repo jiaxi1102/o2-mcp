@@ -157,6 +157,28 @@ def test_owner_connect_then_agents_share_one_session(hosted):
     assert result["ok"] is True and result["stdout"] == "hosted"
     refused = _tool(client, "o2_exec", {"params": {"command": "ssh o2-transfer ls"}})
     assert refused["error"] == "second_hop_refused"
+    # What the text guard misses, the stubs on the session's PATH refuse on O2's side.
+    escaped = _tool(client, "o2_exec", {"params": {"command": "\\ssh o2-transfer ls"}})
+    assert escaped["returncode"] == 126 and "asks for Duo" in escaped["stderr"]
+
+    # The owner's one login serves several agents' commands at once.
+    import threading
+
+    timings: list[float] = []
+
+    def run_one() -> None:
+        started = time.monotonic()
+        assert LocalHelperConnection().run("sleep 1; printf x", timeout=10).stdout == "x"
+        timings.append(time.monotonic() - started)
+
+    started = time.monotonic()
+    workers = [threading.Thread(target=run_one) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+    assert len(timings) == 3 and time.monotonic() - started < 2.5, "commands were serialized"
+    assert controller.status()["last_login_attempt"]["started_at"] == status["last_login_attempt"]["started_at"]
 
     # A second Connect while connected is a local no-op: no second login attempt.
     page = _owner_action(client, csrf, "connect")

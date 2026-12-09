@@ -95,13 +95,16 @@ You need `flyctl`, signed in (`fly auth login`). The examples use app `o2-mcp` i
 - **Replace O2's pinned host keys** after HMS rotates them: `setup --user ... --rescan-host-keys`.
 - **Tool set:** `O2_HOSTED_EXTRA_TOOLS=o2_workspace_gc` adds the dry-run-by-default disk pruner.
   Login, policy-widening and file-transfer tools are never served. `O2_HOSTED_EXEC_HOP_GUARD=off`
-  disables the second-hop refusal (not recommended).
+  disables the text check on `o2_exec`; the `ssh`/`scp`/`sftp` stubs on the session's PATH stay
+  unless `O2_BROKER_ALLOW_SECOND_HOP=1` (not recommended for either).
+- **Concurrency:** up to 4 commands run at once over the one session
+  (`O2_BROKER_MAX_CONCURRENT_COMMANDS`, 1-16). A deploy is needed for a change.
 
 ## Limits
 
 - File transfer tools are not served: the Fly disk is not reachable by agents. Move data inside
   O2 (local `rsync`/`cp`, or a Slurm job, which reaches the transfer node without Duo).
 - The session ends on Fly host maintenance, deploys, O2 login-node reboots, or a network drop
-  longer than about 90 s. The next Connect is one Duo call.
+  longer than about five minutes. The next Connect is one Duo call.
 - Anyone holding a connector token acts as you on O2 while a session is open. Keep the
   passphrase private and use Pause when you do not need agent access.

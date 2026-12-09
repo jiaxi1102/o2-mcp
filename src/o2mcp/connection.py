@@ -507,7 +507,10 @@ class O2Connection:
         never opens a same-UID-replaceable config pathname after authorization.
         """
 
-        remote_program = remote_helper_source()
+        remote_program = remote_helper_source(
+            max_concurrent=self.config.broker_max_concurrent_commands,
+            refuse_second_hop=self.config.broker_refuse_second_hop,
+        )
         remote_command = f"python3 -u -c {shlex.quote(remote_program)}"
         destination = self._broker_destination(target)
         resolved_options = [
@@ -637,6 +640,7 @@ class O2Connection:
                 "launcher_pid": os.getpid(),
                 "startup_timeout": self.config.broker_start_timeout,
                 "transport_argv": self._broker_transport_argv(target),
+                "max_concurrent_commands": self.config.broker_max_concurrent_commands,
             }
             launch_bytes = (json.dumps(launch_payload, sort_keys=True) + "\n").encode("utf-8")
             launch_read_fd, launch_write_fd = os.pipe()

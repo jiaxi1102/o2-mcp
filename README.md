@@ -32,9 +32,18 @@ host:
 3. Every later `o2_exec`, Slurm, workspace, keepalive, and run-organization
    command is length-prefixed JSON sent through the same session's stdin/stdout.
 4. Independently launched MCP tasks share the applicable broker through a
-   mode-0600 Unix socket. Commands are serialized within each role in the MVP.
+   mode-0600 Unix socket. Up to four commands per role run at once over that
+   one channel (`O2_BROKER_MAX_CONCURRENT_COMMANDS`, 1-16), each result tagged
+   with its request id; concurrency never opens another channel or login.
 5. The daemon never reconnects. If the channel dies, its socket disappears and
    later commands fail locally; another login requires another explicit grant.
+   SSH keepalives ride out a network drop of about five minutes
+   (`O2_BROKER_KEEPALIVE_INTERVAL_SECONDS` x `O2_BROKER_KEEPALIVE_COUNT_MAX`,
+   30 x 10 by default) before the session ends.
+6. Session commands run with refusing `ssh`/`scp`/`sftp`/`slogin`/`sshfs`
+   stubs first on `PATH`, because O2 answers a second SSH hop from a login node
+   with a Duo call. Set `O2_BROKER_ALLOW_SECOND_HOP=1` before the broker starts
+   to turn this off.
 
 The workstation-wide `~/.agent_locks/O2_POLICY.json` still defaults fail-closed.
 Both the MCP client and the broker daemon check it before every logical command,

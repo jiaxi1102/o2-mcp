@@ -117,6 +117,7 @@ def _start_local_broker(
     *,
     local_request_timeout=5.0,
     remote_response_grace=5.0,
+    max_concurrent=1,
 ):
     """Start BrokerServer around the production remote helper on a local pipe."""
 
@@ -130,6 +131,7 @@ def _start_local_broker(
         destination={"hostname": "offline.example", "user": "offline", "port": "22"},
         local_request_timeout=local_request_timeout,
         remote_response_grace=remote_response_grace,
+        max_concurrent=max_concurrent,
     )
     thread = threading.Thread(target=server.serve_forever, name="offline-o2-broker", daemon=True)
     thread.start()
@@ -554,40 +556,6 @@ def test_caller_that_disconnects_in_queue_is_never_dispatched(tmp_path, broker_r
         assert client.ping()["commands_completed"] == 1
         assert client.execute("printf after", timeout=5).stdout == "after"
     finally:
-        _stop_local_broker(thread, client)
-
-
-def test_timed_out_queued_stop_is_cancelled_before_shutdown(tmp_path, broker_root):
-    """A stop that reported timeout cannot terminate the shared broker later."""
-
-    _policy, _server, thread, client = _start_local_broker(tmp_path, broker_root)
-    marker = tmp_path / "long-command-started"
-    command_result = []
-    command = "python3 -c " + shlex.quote(
-        "from pathlib import Path; import time; " f"Path({str(marker)!r}).write_text('started'); time.sleep(0.4)"
-    )
-    command_thread = threading.Thread(
-        target=lambda: command_result.append(client.execute(command, timeout=2)),
-        daemon=True,
-    )
-    try:
-        command_thread.start()
-        deadline = time.monotonic() + 2
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert marker.exists(), "the queue occupant never reached its remote execution boundary"
-
-        with pytest.raises(O2BrokerUnavailableError, match="did not answer locally"):
-            client.stop(reason="caller deadline is intentionally shorter than queue", timeout=0.05)
-
-        command_thread.join(timeout=3)
-        assert command_result and command_result[0].returncode == 0
-        # The abandoned stop frame is accepted only after the long command, but
-        # its response write detects the closed caller before mutating lifecycle
-        # state. Later users therefore retain the same healthy channel.
-        assert client.execute("printf still-running", timeout=2).stdout == "still-running"
-    finally:
-        command_thread.join(timeout=3)
         _stop_local_broker(thread, client)
 
 
@@ -1131,85 +1099,55 @@ def test_a_starved_caller_fails_visibly_and_names_the_blocker(tmp_path, broker_r
         _stop_local_broker(thread, client)
 
 
-def test_a_forced_stop_survives_its_own_callers_timeout(tmp_path, broker_root):
-    """The only way to retire a busy broker is a request that outlives its caller.
+def _occupy(client, command, request_id="blocker", timeout=10):
+    occupant = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    occupant.connect(str(client.paths.socket))
+    stream = occupant.makefile("rwb", buffering=0)
+    write_frame(
+        stream,
+        {
+            "type": "exec",
+            "protocol": PROTOCOL_VERSION,
+            "id": request_id,
+            "command": command,
+            "timeout_seconds": timeout,
+            "stdin": None,
+        },
+    )
+    assert read_frame(stream) == {"type": "dispatched", "id": request_id}
+    return occupant, stream
 
-    A busy daemon cannot reach any request until its command ends, so an
-    ordinary stop -- cancelled the moment its caller gives up -- can never retire
-    one. A forced stop is honoured regardless, and is still graceful: the
-    in-flight command runs to completion first.
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_stop_is_answered_while_a_command_runs_and_never_abandons_it(tmp_path, broker_root, force):
+    """Pings and stops no longer wait behind commands, and a stop is still graceful.
+
+    The running command completes and its caller gets its result; only then does
+    the daemon close the one channel. No new command is dispatched meanwhile.
     """
 
     _policy, _server, thread, client = _start_local_broker(tmp_path, broker_root)
-    occupant = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    occupant_stream = None
+    occupant, occupant_stream = _occupy(client, "sleep 1.5; printf occupied")
     try:
-        occupant.connect(str(client.paths.socket))
-        occupant_stream = occupant.makefile("rwb", buffering=0)
-        write_frame(
-            occupant_stream,
-            {
-                "type": "exec",
-                "protocol": PROTOCOL_VERSION,
-                "id": "blocker",
-                "command": "sleep 1.5; printf occupied",
-                "timeout_seconds": 10,
-                "stdin": None,
-            },
-        )
-        assert read_frame(occupant_stream) == {"type": "dispatched", "id": "blocker"}
+        started = time.monotonic()
+        assert client.stop(reason="stop while busy", timeout=1.0, force=force)["type"] == "stopping"
+        assert time.monotonic() - started < 1.0, "the stop was answered at once, not after the command"
 
-        # A forced stop whose caller gives up long before the daemon can reach it.
         with pytest.raises(O2BrokerError):
-            client.stop(reason="forced while busy", timeout=0.1, force=True)
+            client.execute("printf too-late", timeout=5)
 
-        # The occupying command still completes; the stop never abandons it.
         assert read_frame(occupant_stream)["stdout"] == "occupied"
         thread.join(timeout=5)
         assert not thread.is_alive()
         assert not client.paths.socket.exists()
-        assert _read_state(client.paths)["status"] == "stopped"
+        state = _read_state(client.paths)
+        assert state["status"] == "stopped"
+        assert state["commands_completed"] == 1, "the late command was never dispatched"
     finally:
-        if occupant_stream is not None:
-            occupant_stream.close()
+        occupant_stream.close()
         occupant.close()
         if thread.is_alive():
             _stop_local_broker(thread, client)
-
-
-def test_an_unforced_stop_is_still_cancelled_when_its_caller_gives_up(tmp_path, broker_root):
-    """Force is opt-in: the default must not shut a shared broker down late."""
-
-    _policy, _server, thread, client = _start_local_broker(tmp_path, broker_root)
-    occupant = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    occupant_stream = None
-    try:
-        occupant.connect(str(client.paths.socket))
-        occupant_stream = occupant.makefile("rwb", buffering=0)
-        write_frame(
-            occupant_stream,
-            {
-                "type": "exec",
-                "protocol": PROTOCOL_VERSION,
-                "id": "blocker",
-                "command": "sleep 1.5; printf occupied",
-                "timeout_seconds": 10,
-                "stdin": None,
-            },
-        )
-        assert read_frame(occupant_stream) == {"type": "dispatched", "id": "blocker"}
-
-        with pytest.raises(O2BrokerError):
-            client.stop(reason="unforced while busy", timeout=0.1)
-
-        assert read_frame(occupant_stream)["stdout"] == "occupied"
-        # The abandoned stop was discarded, so the broker is still serving.
-        assert client.execute("printf alive", timeout=5).stdout == "alive"
-    finally:
-        if occupant_stream is not None:
-            occupant_stream.close()
-        occupant.close()
-        _stop_local_broker(thread, client)
 
 
 def test_force_is_only_recommended_for_a_confirmed_busy_broker(tmp_path):
@@ -1640,11 +1578,11 @@ def test_busy_receipt_names_the_command_holding_the_serialized_channel(tmp_path,
         while status.get("busy") is not True and time.monotonic() < deadline:
             status = client.local_status()
 
-        # The daemon is healthy but serialized, so it cannot answer a ping while
-        # this command runs. Without the receipt that is indistinguishable from a
-        # daemon that has stopped serving entirely.
+        # The daemon answers pings while commands run, and both the ping and
+        # the receipt name what is running and for how long.
         assert status["busy"] is True
-        assert status["responsive"] is False
+        assert status["responsive"] is True
+        assert status["running_commands"] == 1
         assert status["in_flight"]["request_id"] == "channel-occupant"
         assert status["in_flight"]["command"]["preview"] == "sleep 3; printf occupied"
         assert status["busy_for_seconds"] >= 0
@@ -2670,3 +2608,120 @@ def test_on_vpn_launcher_auto_authorizes_exactly_one_broker(tmp_path, broker_roo
         deadline = time.monotonic() + 5
         while client.launch_in_progress() and time.monotonic() < deadline:
             time.sleep(0.05)
+
+
+def _run_together(client, commands, timeout=10):
+    results: dict = {}
+
+    def run(index, command):
+        results[index] = client.execute(command, timeout=timeout)
+
+    threads = [threading.Thread(target=run, args=(i, c), daemon=True) for i, c in enumerate(commands)]
+    started = time.monotonic()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=timeout + 5)
+    return results, time.monotonic() - started
+
+
+def test_commands_run_side_by_side_over_the_one_channel(tmp_path, broker_root):
+    """Four one-second commands take about one second, not four, on one SSH process."""
+
+    _policy, server, thread, client = _start_local_broker(tmp_path, broker_root, max_concurrent=4)
+    try:
+        ssh_pid = client.ping()["ssh_pid"]
+        results, elapsed = _run_together(client, [f"sleep 1; printf {i}" for i in range(4)])
+        assert {i: r.stdout for i, r in results.items()} == {0: "0", 1: "1", 2: "2", 3: "3"}
+        assert elapsed < 2.5, f"commands were serialized ({elapsed:.1f}s)"
+        pong = client.ping()
+        assert pong["ssh_pid"] == ssh_pid, "still the one transport: no new channel or login"
+        assert pong["commands_completed"] == 4
+        assert pong["max_concurrent"] == 4
+        assert _read_state(client.paths)["in_flight_commands"] == []
+    finally:
+        _stop_local_broker(thread, client)
+
+
+def test_concurrency_is_bounded_by_the_slot_count(tmp_path, broker_root):
+    _policy, _server, thread, client = _start_local_broker(tmp_path, broker_root, max_concurrent=2)
+    try:
+        results, elapsed = _run_together(client, ["sleep 1; printf x"] * 3)
+        assert [r.stdout for r in results.values()] == ["x", "x", "x"]
+        assert elapsed >= 1.9, f"a third command ran without a free slot ({elapsed:.1f}s)"
+    finally:
+        _stop_local_broker(thread, client)
+
+
+def test_status_names_every_running_command(tmp_path, broker_root):
+    _policy, _server, thread, client = _start_local_broker(tmp_path, broker_root, max_concurrent=4)
+    first, first_stream = _occupy(client, "sleep 1.5; printf one", request_id="one")
+    second, second_stream = _occupy(client, "sleep 1.5; printf two", request_id="two")
+    try:
+        deadline = time.monotonic() + 3
+        status = client.local_status()
+        # The receipt is published just after each dispatch, so wait for both.
+        while len(status.get("in_flight_commands") or []) != 2 and time.monotonic() < deadline:
+            status = client.local_status()
+        assert status["responsive"] is True and status["busy"] is True
+        assert status["running_commands"] == 2
+        assert {c["request_id"] for c in status["in_flight_commands"]} == {"one", "two"}
+        assert read_frame(first_stream)["stdout"] == "one"
+        assert read_frame(second_stream)["stdout"] == "two"
+        assert client.local_status()["busy"] is False
+    finally:
+        for stream, sock in ((first_stream, first), (second_stream, second)):
+            stream.close()
+            sock.close()
+        _stop_local_broker(thread, client)
+
+
+def test_a_stalled_command_still_tears_down_the_channel_with_others_running(tmp_path, broker_root):
+    """The silent-transport watchdog still holds when several commands share the channel."""
+
+    _policy, _server, thread, client = _start_local_broker(
+        tmp_path, broker_root, remote_response_grace=0.05, max_concurrent=4
+    )
+    try:
+        with pytest.raises(O2BrokerError, match="dispatched but its result was lost"):
+            client.execute("kill -STOP $PPID", timeout=0.05)
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        state = _read_state(client.paths)
+        assert state["status"] == "failed"
+        assert "response made no progress" in state["error"]
+    finally:
+        if thread.is_alive():
+            _stop_local_broker(thread, client)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ssh transfer hostname",
+        "\\ssh transfer hostname",
+        's""sh transfer hostname',
+        "sh -c 'scp a transfer:/tmp/b'",
+        "command sftp transfer",
+    ],
+)
+def test_second_hop_programs_are_refused_inside_the_session(tmp_path, broker_root, command):
+    """Stubs on PATH catch what a text scan cannot: escapes, quoting, and scripts."""
+
+    _policy, _server, thread, client = _start_local_broker(tmp_path, broker_root)
+    try:
+        result = client.execute(command, timeout=5)
+        assert result.returncode == 126
+        assert "asks for Duo" in result.stderr
+        assert client.execute("printf ok", timeout=5).stdout == "ok"
+    finally:
+        _stop_local_broker(thread, client)
+
+
+def test_second_hop_stubs_can_be_switched_off():
+    source = remote_helper_source(refuse_second_hop=False)
+    assert "REFUSE_SECOND_HOP = False" in source
+    with pytest.raises(ValueError, match="max_concurrent"):
+        remote_helper_source(max_concurrent=0)
+    with pytest.raises(ValueError, match="max_concurrent"):
+        remote_helper_source(max_concurrent=17)
