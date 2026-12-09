@@ -251,3 +251,44 @@ def test_passphrase_failures_lock_consent_and_owner_console(hosted):
         assert client.post("/owner/login", data={"passphrase": "wrong wrong wrong"}).status_code == 401
     locked = client.post("/owner/login", data={"passphrase": PASSPHRASE})
     assert locked.status_code == 429
+
+
+class FailingTransportConnection(LocalHelperConnection):
+    """A transport that exits before the protocol hello, like a refused login."""
+
+    def _broker_transport_argv(self, target: str) -> list[str]:
+        self._broker_destination(target)
+        return [sys.executable, "-c", "pass"]
+
+
+def test_owner_can_skip_the_cooldown_after_a_failed_connect(hosted):
+    client, controller = hosted
+    csrf = _owner_sign_in(client)
+    working_factory = controller._factory  # noqa: SLF001
+    controller._factory = FailingTransportConnection  # noqa: SLF001
+    _owner_action(client, csrf, "connect")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        attempt = controller.status()["last_login_attempt"]
+        if attempt and attempt["outcome"] != "active" and controller.status()["session"] == "disconnected":
+            break
+        time.sleep(0.1)
+    failed = controller.status()
+    assert failed["last_login_attempt"]["outcome"] == "failed"
+    assert failed["login_cooldown_seconds"] > 0
+
+    # Plain Connect still honours the cooldown; the owner sees the override button.
+    page = _owner_action(client, csrf, "connect")
+    assert "cooling down" in page
+    assert "Skip cooldown and connect" in page
+
+    # Agents can never use the override: it exists only as an owner console action.
+    controller._factory = working_factory  # noqa: SLF001
+    _owner_action(client, csrf, "connect_now")
+    status = _wait_for(controller, "connected")
+    assert status["last_login_attempt"]["outcome"] == "success"
+    events = [event["event"] for event in LocalHelperConnection().policy.snapshot().state["events"]]
+    assert "login_cooldown_overridden" in events
+
+    _owner_action(client, csrf, "disconnect")
+    _wait_for(controller, "disconnected")
