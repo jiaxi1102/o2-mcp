@@ -534,6 +534,43 @@ class O2PolicyStore:
             )
             self._write_next_revision(state)
 
+    def override_login_cooldown(self, *, approval_reference: str) -> bool:
+        """End a finished attempt's retry cooldown early, on the owner's explicit request.
+
+        Only a terminal (finished) attempt can be overridden: an ``active`` one may
+        still have a Duo call pending, so it is refused. The override is recorded as
+        ``cooldown_overridden_at`` on the receipt plus a ``login_cooldown_overridden``
+        event, so the shortened cooldown stays visible evidence. Returns whether a
+        running cooldown was actually cleared.
+        """
+
+        reference = approval_reference.strip()
+        if not reference:
+            raise ValueError("approval_reference is required to override the login cooldown")
+        with self._locked():
+            state = self._read_valid_state()
+            attempt = state.get("login_attempt")
+            if not isinstance(attempt, dict):
+                return False
+            if attempt.get("outcome") == "active":
+                raise O2LoginGrantError(
+                    "The last O2 login attempt is still in progress; its cooldown cannot be overridden yet."
+                )
+            now = self._clock()
+            if float(attempt.get("blocked_until", 0.0)) <= now:
+                return False
+            attempt["cooldown_overridden_at"] = now
+            attempt["blocked_until"] = now
+            self._append_event(
+                state,
+                "login_cooldown_overridden",
+                grant_id=attempt.get("grant_id"),
+                target=attempt.get("target"),
+                approval_reference=reference,
+            )
+            self._write_next_revision(state)
+            return True
+
     def _consume_login_grant_locked(
         self,
         grant_id: str,
@@ -750,6 +787,16 @@ class O2PolicyStore:
                 raise O2PolicyInvalidError(
                     "a successful login_attempt must have returncode 0 and clear its cooldown at finished_at"
                 )
+        elif "cooldown_overridden_at" in attempt:
+            # The owner ended this finished attempt's cooldown early; the receipt
+            # must prove exactly when, and only a terminal attempt qualifies.
+            overridden_at = attempt["cooldown_overridden_at"]
+            if type(overridden_at) not in {int, float} or not math.isfinite(overridden_at):
+                raise O2PolicyInvalidError("login_attempt.cooldown_overridden_at must be a finite timestamp")
+            if attempt["outcome"] == "active" or overridden_at < finished_at:
+                raise O2PolicyInvalidError("only a finished login_attempt can have its cooldown overridden")
+            if attempt["blocked_until"] != overridden_at:
+                raise O2PolicyInvalidError("an overridden login_attempt must end its cooldown when it was overridden")
         elif attempt["blocked_until"] < (attempt["started_at"] + DEFAULT_LOGIN_COOLDOWN_SECONDS):
             raise O2PolicyInvalidError("a non-success login_attempt must preserve the full retry cooldown")
 

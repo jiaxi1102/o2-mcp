@@ -490,6 +490,11 @@ class O2Connection:
         client = self._broker_client(transfer=transfer)
         return client.local_status()
 
+    def broker_launch_in_progress(self, *, transfer: bool = False) -> bool:
+        """Return whether a broker daemon holds its lifetime lock; local only, never SSH."""
+
+        return self._broker_client(transfer=transfer).launch_in_progress()
+
     def _broker_transport_argv(self, target: str) -> list[str]:
         """Build the sole authentication-capable persistent SSH session argv.
 

@@ -126,6 +126,14 @@ the user before separately issuing an `allow_offvpn=true` grant. This automatic
 connection permission does not authorize transfer, submission, cancellation,
 deletion, promotion, archive, or any other remote mutation.
 
+## Hosted on Fly (always on)
+
+`o2-mcp-hosted` serves these tools as a remote MCP connector (streamable HTTP + OAuth) from
+one always-on host, so cloud agents can use O2 without a laptop. Duo stays on: the owner opens
+the single shared login from a passphrase-protected console with one Duo call, agents can never
+start a login, and `o2_exec` refuses second SSH hops that O2 would challenge. Runbook and
+details: [docs/FLY.md](docs/FLY.md).
+
 ## Install
 
 ```bash

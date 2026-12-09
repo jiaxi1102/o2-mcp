@@ -649,3 +649,68 @@ def test_malformed_policy_repair_preserves_recent_retry_cooldown(tmp_path):
             allow_offvpn=False,
             approval_reference="must remain blocked",
         )
+
+
+def test_owner_can_override_a_finished_attempts_cooldown(tmp_path):
+    """The owner may end a failed attempt's cooldown early; it stays on record."""
+
+    now = [1000.0]
+    store = _reuse_store(tmp_path, client_id="client-a", clock=lambda: now[0])
+    grant = store.authorize_login(
+        expected_revision=store.snapshot().revision,
+        expected_generation=store.snapshot().generation,
+        target="login",
+        allow_offvpn=True,
+        approval_reference="first attempt",
+    )
+    store.consume_login_grant(grant.id, "login")
+
+    # An active attempt may still have a Duo call pending: no override.
+    with pytest.raises(O2LoginGrantError, match="still in progress"):
+        store.override_login_cooldown(approval_reference="too early")
+
+    now[0] += 50.0
+    store.finish_login_attempt(grant.id, outcome="failed", returncode=None)
+    now[0] += 10.0
+    assert store.override_login_cooldown(approval_reference="owner console connect_now") is True
+    assert store.override_login_cooldown(approval_reference="again") is False
+
+    state = store.snapshot().state
+    assert state["login_attempt"]["cooldown_overridden_at"] == 1060.0
+    assert state["login_attempt"]["blocked_until"] == 1060.0
+    assert state["events"][-1]["event"] == "login_cooldown_overridden"
+
+    # Reloading validates the overridden receipt, and a new grant is allowed.
+    reloaded = O2PolicyStore(tmp_path / "O2_POLICY.json", client_id="client-b", clock=lambda: now[0])
+    assert reloaded.snapshot().valid is True
+    replacement = reloaded.authorize_login(
+        expected_revision=reloaded.snapshot().revision,
+        expected_generation=reloaded.snapshot().generation,
+        target="login",
+        allow_offvpn=True,
+        approval_reference="owner retry",
+    )
+    assert replacement.id != grant.id
+
+
+def test_override_without_a_recorded_override_time_fails_closed(tmp_path):
+    """A shortened cooldown with no override receipt is still corrupt state."""
+
+    now = [1000.0]
+    store = _reuse_store(tmp_path, client_id="client-a", clock=lambda: now[0])
+    grant = store.authorize_login(
+        expected_revision=store.snapshot().revision,
+        expected_generation=store.snapshot().generation,
+        target="login",
+        allow_offvpn=True,
+        approval_reference="first attempt",
+    )
+    store.consume_login_grant(grant.id, "login")
+    store.finish_login_attempt(grant.id, outcome="failed", returncode=255)
+    store.override_login_cooldown(approval_reference="owner")
+
+    path = tmp_path / "O2_POLICY.json"
+    payload = json.loads(path.read_text())
+    payload["login_attempt"]["cooldown_overridden_at"] = 990.0  # before finished_at
+    path.write_text(json.dumps(payload))
+    assert store.snapshot().valid is False
